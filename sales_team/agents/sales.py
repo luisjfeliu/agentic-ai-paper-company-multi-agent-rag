@@ -22,6 +22,15 @@ from sales_team.schemas import FulfillmentLineResult, FulfillmentReceipt, OrderC
 # Serialize sale verification and DB commit operations across concurrent calls.
 _SALES_LOCK = threading.Lock()
 
+# Tracks unresolved uncertain sale writes keyed by (db_key, item_name, tx_date)
+# so no concurrent or subsequent request can commit a matching sale until the
+# original writer's outcome is reconciled against the database.
+_UNRESOLVED_SALES: Dict[tuple[str, str, str], Dict[str, Any]] = {}
+
+
+class UnresolvedSaleError(RuntimeError):
+    """Raised when a prior uncertain sale write cannot be reconciled with the DB."""
+
 # Internal financial and diagnostic terms that must never appear in customer-facing text.
 FORBIDDEN_CUSTOMER_TERMS = (
     "cash balance",
@@ -170,6 +179,14 @@ def _record_decline(
     }
 
 
+def _db_identity_key(db_engine: Any) -> str:
+    """Return a stable key identifying the target database across engines."""
+    url = str(getattr(db_engine, "url", ""))
+    if not url or url.endswith(":memory:"):
+        return f"mem:{id(db_engine)}"
+    return url
+
+
 def _count_matching_sales(
     db_engine: Any, item_name: str, quantity: int, price: float, tx_date: str
 ) -> int:
@@ -198,34 +215,38 @@ def _count_matching_sales(
 
 
 def _finalize_commit_record(
-    ctx: RunContext[OrderContext],
+    order_ctx: OrderContext,
     canonical_name: str,
     qty: int,
     price_f: float,
+    tx_date: str,
     confirmed_delivery: str,
     fallback_remaining_stock: int,
     recovered: bool = False,
 ) -> Dict[str, Any]:
-    """Record a committed sale in context immediately and refresh remaining stock safely."""
-    ctx.deps.uncertain_sales.pop(canonical_name, None)
-    ctx.deps.declined_sales.pop(canonical_name, None)
+    """Record a committed sale on ``order_ctx`` immediately and refresh stock safely."""
+    order_ctx.uncertain_sales.pop(canonical_name, None)
+    order_ctx.declined_sales.pop(canonical_name, None)
+    _UNRESOLVED_SALES.pop(
+        (_db_identity_key(order_ctx.backend.db_engine), canonical_name, tx_date),
+        None,
+    )
     remaining_stock = max(0, int(fallback_remaining_stock))
-    ctx.deps.committed_sales[canonical_name] = {
+    order_ctx.committed_sales[canonical_name] = {
         "quantity": qty,
         "total_price": price_f,
         "remaining_stock": remaining_stock,
         "confirmed_delivery_date": confirmed_delivery,
     }
     try:
-        as_of_date = _parse_date_or_retry(ctx.deps.request_date)
-        post_df = ctx.deps.backend.get_stock_level(canonical_name, as_of_date)
+        post_df = order_ctx.backend.get_stock_level(canonical_name, tx_date)
         raw_post = (
             post_df["current_stock"].iloc[0] if not post_df.empty else remaining_stock
         )
         remaining_stock = (
             max(0, int(raw_post)) if not pd.isna(raw_post) else remaining_stock
         )
-        ctx.deps.committed_sales[canonical_name]["remaining_stock"] = remaining_stock
+        order_ctx.committed_sales[canonical_name]["remaining_stock"] = remaining_stock
     except Exception:
         # Keep the already-recorded idempotent commit and computed stock fallback.
         pass
@@ -245,6 +266,56 @@ def _finalize_commit_record(
             f"estimated delivery {confirmed_delivery}."
         ),
     }
+
+
+def _reconcile_unresolved_entry(
+    key: tuple[str, str, str],
+) -> Optional[tuple[OrderContext, Dict[str, Any]]]:
+    """Attempt to reconcile a registered unresolved sale write (caller holds ``_SALES_LOCK``).
+
+    Returns ``(owner_ctx, result_dict)`` if the write was confirmed committed, or
+    ``None`` if it was confirmed uncommitted (and cleared). Raises
+    ``UnresolvedSaleError`` if the database read fails so the lock entry stays
+    protected and no other request can race past or steal the commit.
+    """
+    entry = _UNRESOLVED_SALES.get(key)
+    if entry is None:
+        return None
+    owner_ctx: OrderContext = entry["owner_ctx"]
+    item_name: str = entry["item_name"]
+    qty: int = int(entry["quantity"])
+    price_f: float = round(float(entry["total_price"]), 2)
+    tx_date: str = str(entry["tx_date"])
+    pre_count: int = int(entry["pre_count"])
+    confirmed_delivery: str = str(entry["confirmed_delivery_date"])
+    fallback_remaining: int = int(entry["fallback_remaining_stock"])
+
+    try:
+        post_count = _count_matching_sales(
+            owner_ctx.backend.db_engine, item_name, qty, price_f, tx_date
+        )
+    except Exception as exc:
+        raise UnresolvedSaleError(
+            f"Cannot safely proceed for '{item_name}' on {tx_date}: "
+            "a prior sale write outcome could not be verified."
+        ) from exc
+
+    if post_count > pre_count:
+        result = _finalize_commit_record(
+            owner_ctx,
+            item_name,
+            qty,
+            price_f,
+            tx_date,
+            confirmed_delivery,
+            fallback_remaining,
+            recovered=True,
+        )
+        return owner_ctx, result
+
+    owner_ctx.uncertain_sales.pop(item_name, None)
+    _UNRESOLVED_SALES.pop(key, None)
+    return None
 
 
 def finalize_sale_transaction(
@@ -328,28 +399,29 @@ def finalize_sale_transaction(
                 "reason": "Skipped duplicate sale: item was already committed in this request.",
             }
 
-        # Reconcile any prior uncertain write (e.g., error after to_sql commit)
-        # BEFORE re-checking stock or attempting another insert.
-        if canonical_name in ctx.deps.uncertain_sales:
+        # Reconcile any unresolved write for this (db, item, date) — owned by this
+        # context OR another request — BEFORE checking stock or attempting a write.
+        unresolved_key = (_db_identity_key(backend.db_engine), canonical_name, as_of_date)
+        if unresolved_key in _UNRESOLVED_SALES:
+            reconciled = _reconcile_unresolved_entry(unresolved_key)
+            if reconciled is not None and reconciled[0] is ctx.deps:
+                return reconciled[1]
+        elif canonical_name in ctx.deps.uncertain_sales:
+            # Defensive fallback if context state alone still records an uncertain write.
             pending = ctx.deps.uncertain_sales[canonical_name]
-            post_count = _count_matching_sales(
-                backend.db_engine,
+            fallback_key = (
+                _db_identity_key(backend.db_engine),
                 canonical_name,
-                int(pending["quantity"]),
-                float(pending["total_price"]),
                 str(pending["tx_date"]),
             )
-            if post_count > int(pending["pre_count"]):
-                return _finalize_commit_record(
-                    ctx,
-                    canonical_name,
-                    int(pending["quantity"]),
-                    round(float(pending["total_price"]), 2),
-                    str(pending["confirmed_delivery_date"]),
-                    int(pending["fallback_remaining_stock"]),
-                    recovered=True,
-                )
-            ctx.deps.uncertain_sales.pop(canonical_name, None)
+            _UNRESOLVED_SALES[fallback_key] = {
+                "owner_ctx": ctx.deps,
+                "item_name": canonical_name,
+                **pending,
+            }
+            reconciled = _reconcile_unresolved_entry(fallback_key)
+            if reconciled is not None and reconciled[0] is ctx.deps:
+                return reconciled[1]
 
         # Require explicit approved_sale_lines derived from a validated QuoteProposal.
         if not ctx.deps.approved_sale_lines:
@@ -436,14 +508,14 @@ def finalize_sale_transaction(
                 remaining_stock=max(0, ledger_stock),
             )
 
-        # Snapshot pre-write row count and mark pending BEFORE create_transaction
-        # so an error after to_sql commits (e.g., last_insert_rowid failure) can be
-        # reconciled instead of double-charging on retry.
+        # Snapshot pre-write row count and register both context and global
+        # unresolved markers BEFORE create_transaction so an error after to_sql
+        # commits can be reconciled without double-charging or cross-request theft.
         pre_count = _count_matching_sales(
             backend.db_engine, canonical_name, qty, price_f, as_of_date
         )
         fallback_remaining = max(0, ledger_stock - qty)
-        ctx.deps.uncertain_sales[canonical_name] = {
+        pending_record = {
             "quantity": qty,
             "total_price": price_f,
             "tx_date": as_of_date,
@@ -451,36 +523,28 @@ def finalize_sale_transaction(
             "confirmed_delivery_date": confirmed_delivery,
             "fallback_remaining_stock": fallback_remaining,
         }
+        ctx.deps.uncertain_sales[canonical_name] = pending_record
+        _UNRESOLVED_SALES[unresolved_key] = {
+            "owner_ctx": ctx.deps,
+            "item_name": canonical_name,
+            **pending_record,
+        }
         try:
             backend.create_transaction(
                 canonical_name, "sales", qty, price_f, as_of_date
             )
         except Exception:
-            try:
-                post_count = _count_matching_sales(
-                    backend.db_engine, canonical_name, qty, price_f, as_of_date
-                )
-            except Exception:
-                # Retain uncertain_sales so the next retry reconciles before inserting.
-                raise
-            if post_count > pre_count:
-                return _finalize_commit_record(
-                    ctx,
-                    canonical_name,
-                    qty,
-                    price_f,
-                    confirmed_delivery,
-                    fallback_remaining,
-                    recovered=True,
-                )
-            ctx.deps.uncertain_sales.pop(canonical_name, None)
+            reconciled = _reconcile_unresolved_entry(unresolved_key)
+            if reconciled is not None:
+                return reconciled[1]
             raise
 
         return _finalize_commit_record(
-            ctx,
+            ctx.deps,
             canonical_name,
             qty,
             price_f,
+            as_of_date,
             confirmed_delivery,
             fallback_remaining,
             recovered=False,
@@ -494,9 +558,32 @@ def build_receipt_from_context(
 ) -> FulfillmentReceipt:
     """Deterministically build a DB-consistent ``FulfillmentReceipt`` from context state.
 
-    Used to reconcile committed/declined/unattempted outcomes even if an agent run
-    exhausts output-validation retries after one or more sales were already committed.
+    Reconciles any unresolved ``uncertain_sales`` against the database first.
+    Raises ``UnresolvedSaleError`` instead of emitting a misleading definitive
+    receipt if any uncertain write still cannot be verified.
     """
+    with _SALES_LOCK:
+        for item_name, pending in list(ctx.uncertain_sales.items()):
+            key = (
+                _db_identity_key(ctx.backend.db_engine),
+                item_name,
+                str(pending["tx_date"]),
+            )
+            if key not in _UNRESOLVED_SALES:
+                _UNRESOLVED_SALES[key] = {
+                    "owner_ctx": ctx,
+                    "item_name": item_name,
+                    **pending,
+                }
+            _reconcile_unresolved_entry(key)
+
+        if ctx.uncertain_sales:
+            unresolved = sorted(ctx.uncertain_sales.keys())
+            raise UnresolvedSaleError(
+                f"Cannot issue a definitive FulfillmentReceipt while sale writes "
+                f"remain unresolved for: {unresolved}."
+            )
+
     lines: List[FulfillmentLineResult] = []
     for name, rec in ctx.committed_sales.items():
         lines.append(
@@ -654,6 +741,11 @@ def validate_fulfillment_output(
     if not ctx.deps.financial_health_checked:
         raise ModelRetry(
             "You must call review_financial_health before returning a FulfillmentReceipt."
+        )
+    if ctx.deps.uncertain_sales:
+        raise ModelRetry(
+            "Cannot return a final FulfillmentReceipt while uncertain sale writes remain "
+            f"unresolved: {sorted(ctx.deps.uncertain_sales.keys())}."
         )
 
     effective_deadline = _resolve_effective_deadline(ctx, None)

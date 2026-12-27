@@ -5,7 +5,7 @@ from sales_team.agents import (
     create_quoting_agent,
     create_sales_fulfillment_agent,
 )
-from sales_team.agents.sales import build_receipt_from_context
+from sales_team.agents.sales import UnresolvedSaleError, build_receipt_from_context
 from sales_team.catalog import (
     find_canonical_name,
     get_min_stock_level,
@@ -37,6 +37,7 @@ __all__ = [
     "QuoteLineItem",
     "QuoteProposal",
     "ResolvedLineItem",
+    "UnresolvedSaleError",
     "build_model",
     "build_receipt_from_context",
     "create_inventory_agent",

@@ -46,6 +46,7 @@ from sales_team.agents.quoting import (
     is_historical_scale_outlier,
 )
 from sales_team.agents.sales import (
+    UnresolvedSaleError,
     build_receipt_from_context,
     finalize_sale_transaction,
     review_financial_health,
@@ -2383,7 +2384,7 @@ class TestSalesFulfillment(unittest.TestCase):
             )
             review_financial_health(ctx2)
             with patch.object(sales_mod, "_count_matching_sales", side_effect=flaky_count):
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(UnresolvedSaleError):
                     finalize_sale_transaction(ctx2, "A4 paper", 100, 5.0)
                 self.assertIn("A4 paper", ctx2.deps.uncertain_sales)
                 recovered = finalize_sale_transaction(ctx2, "A4 paper", 100, 5.0)
@@ -2398,6 +2399,139 @@ class TestSalesFulfillment(unittest.TestCase):
             b2.db_engine.dispose()
             if os.path.exists(p2):
                 os.remove(p2)
+
+    def test_build_receipt_reconciles_uncertain_sale_and_refuses_when_still_unverified(self):
+        from unittest.mock import patch
+        from sales_team.agents import sales as sales_mod
+
+        orig_create = self.backend.create_transaction
+        orig_count = sales_mod._count_matching_sales
+        state = {"tx_fail": True, "count_fail": False}
+
+        def failing_after_commit(item_name, tx_type, qty, price, date):
+            row_id = orig_create(item_name, tx_type, qty, price, date)
+            if tx_type == "sales" and state["tx_fail"]:
+                state["tx_fail"] = False
+                state["count_fail"] = True
+                raise RuntimeError("rowid failed after commit")
+            return row_id
+
+        def maybe_fail_count(*args, **kwargs):
+            if state["count_fail"]:
+                raise RuntimeError("count read unavailable")
+            return orig_count(*args, **kwargs)
+
+        backend = PaperCompanyBackend(
+            db_engine=self.backend.db_engine,
+            paper_supplies=self.backend.paper_supplies,
+            create_transaction=failing_after_commit,
+            get_all_inventory=self.backend.get_all_inventory,
+            get_stock_level=self.backend.get_stock_level,
+            get_supplier_delivery_date=self.backend.get_supplier_delivery_date,
+            get_cash_balance=self.backend.get_cash_balance,
+            generate_financial_report=self.backend.generate_financial_report,
+            search_quote_history=self.backend.search_quote_history,
+        )
+        ctx = DummyCtx(
+            OrderContext(
+                backend=backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                approved_sale_lines={"A4 paper": {"quantity": 100, "total_price": 5.0}},
+            )
+        )
+        review_financial_health(ctx)
+        with patch.object(sales_mod, "_count_matching_sales", side_effect=maybe_fail_count):
+            with self.assertRaises(UnresolvedSaleError):
+                finalize_sale_transaction(ctx, "A4 paper", 100, 5.0)
+            # While still unverifiable, build_receipt_from_context MUST refuse to emit rejected/$0.
+            with self.assertRaises(UnresolvedSaleError):
+                build_receipt_from_context(ctx.deps)
+            # Once read recovers, receipt reconciles and reports the real $5.00 sale.
+            state["count_fail"] = False
+            receipt = build_receipt_from_context(ctx.deps)
+
+        self.assertEqual(receipt.status, "fulfilled")
+        self.assertEqual(receipt.total_charged, 5.0)
+        self.assertEqual(ctx.deps.uncertain_sales, {})
+        self.assertEqual(len(ctx.deps.committed_sales), 1)
+        self.assertEqual(receipt.lines[0].committed, True)
+
+    def test_unresolved_sale_blocks_cross_request_theft_and_reconciles_fairly(self):
+        from unittest.mock import patch
+        from sales_team.agents import sales as sales_mod
+
+        orig_create_a = self.backend.create_transaction
+        orig_count = sales_mod._count_matching_sales
+        state = {"fail_before_insert": True, "count_fail": False}
+
+        def failing_before_insert(item_name, tx_type, qty, price, date):
+            if tx_type == "sales" and state["fail_before_insert"]:
+                state["fail_before_insert"] = False
+                state["count_fail"] = True
+                raise RuntimeError("failed before inserting")
+            return orig_create_a(item_name, tx_type, qty, price, date)
+
+        def maybe_fail_count(*args, **kwargs):
+            if state["count_fail"]:
+                raise RuntimeError("transient read error")
+            return orig_count(*args, **kwargs)
+
+        backend_a = PaperCompanyBackend(
+            db_engine=self.backend.db_engine,
+            paper_supplies=self.backend.paper_supplies,
+            create_transaction=failing_before_insert,
+            get_all_inventory=self.backend.get_all_inventory,
+            get_stock_level=self.backend.get_stock_level,
+            get_supplier_delivery_date=self.backend.get_supplier_delivery_date,
+            get_cash_balance=self.backend.get_cash_balance,
+            generate_financial_report=self.backend.generate_financial_report,
+            search_quote_history=self.backend.search_quote_history,
+        )
+        ctx_a = DummyCtx(
+            OrderContext(
+                backend=backend_a,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                approved_sale_lines={"A4 paper": {"quantity": 100, "total_price": 5.0}},
+            )
+        )
+        ctx_b = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                approved_sale_lines={"A4 paper": {"quantity": 100, "total_price": 5.0}},
+            )
+        )
+        review_financial_health(ctx_a)
+        review_financial_health(ctx_b)
+
+        with patch.object(sales_mod, "_count_matching_sales", side_effect=maybe_fail_count):
+            # A fails before insert and cannot verify outcome.
+            with self.assertRaises(UnresolvedSaleError):
+                finalize_sale_transaction(ctx_a, "A4 paper", 100, 5.0)
+            # While A is still unresolved, B MUST NOT commit a matching sale.
+            with self.assertRaises(UnresolvedSaleError):
+                finalize_sale_transaction(ctx_b, "A4 paper", 100, 5.0)
+
+            # Once count reads recover (showing 0 rows), B clears A's uncommitted marker and commits.
+            state["count_fail"] = False
+            res_b = finalize_sale_transaction(ctx_b, "A4 paper", 100, 5.0)
+            self.assertTrue(res_b["committed"])
+            self.assertEqual(ctx_a.deps.committed_sales, {})
+            self.assertEqual(ctx_a.deps.uncertain_sales, {})
+
+            # A retries and MUST NOT steal B's sale: it writes its own distinct row (2 rows total).
+            res_a = finalize_sale_transaction(ctx_a, "A4 paper", 100, 5.0)
+            self.assertTrue(res_a["committed"])
+            self.assertEqual(res_a["remaining_stock"], 72)
+
+        tx = pd.read_sql(
+            "SELECT * FROM transactions WHERE item_name='A4 paper' AND transaction_type='sales'",
+            self.backend.db_engine,
+        )
+        self.assertEqual(len(tx), 2)
 
     def test_intervening_sales_zero_out_new_batch_when_prior_stock_was_zero(self):
         # Poster paper starts at 0. Customer A buys 50 arriving Apr 2.
