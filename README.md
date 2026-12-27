@@ -16,6 +16,21 @@ This project challenges your ability to orchestrate agents using modern Python f
 
 ---
 
+## Architecture
+
+The system uses **4 agents** (within the 5-agent maximum) built with **`pydantic-ai`** on `gpt-6-luna`:
+
+1. **`orchestrator_agent`** — parses inquiries, `request_date` (`YYYY-MM-DD`), and deadlines; delegates sequentially; applies mixed-order partial fulfillment; returns transparent, customer-safe responses.
+2. **`inventory_agent`** — resolves items against `paper_supplies`, checks stock and supplier lead times, and places cash-checked `stock_orders` restocks.
+3. **`quoting_agent`** — consults filtered historical quotes (`search_quote_history`) and computes deterministic catalog-grounded quotes with tiered bulk discounts.
+4. **`sales_fulfillment_agent`** — runs internal solvency and financial health checks, re-verifies stock, and commits approved `sales` transactions.
+
+![Multi-Agent Workflow Diagram](workflow_diagram.png)
+
+Editable Mermaid source: [`workflow_diagram.mmd`](workflow_diagram.mmd).
+
+---
+
 ## What’s Included
 
 From the `project.zip` starter archive, you will find:
@@ -24,6 +39,8 @@ From the `project.zip` starter archive, you will find:
 - `quotes.csv`: Historical quote data used for reference by quoting agents
 - `quote_requests.csv`: Incoming customer requests used to build quoting logic
 - `quote_requests_sample.csv`: A set of simulated test cases to evaluate your system
+- `workflow_diagram.png`: Rendered diagram of the 4-agent architecture, tools, helper mappings, and data flow
+- `workflow_diagram.mmd`: Editable Mermaid source for the workflow diagram
 
 ---
 
