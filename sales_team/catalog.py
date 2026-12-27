@@ -255,6 +255,8 @@ def resolve_catalog_item(
             "unit_price": None,
             "ambiguous_unit": False,
             "detected_unit": None,
+            "substitution_required": False,
+            "substitution_reason": None,
             "match_note": "Empty item query.",
         }
 
@@ -270,6 +272,8 @@ def resolve_catalog_item(
             "unit_price": float(entry["unit_price"]),
             "ambiguous_unit": bool(detected_unit),
             "detected_unit": detected_unit,
+            "substitution_required": False,
+            "substitution_reason": None,
             "match_note": "Exact catalog match.",
         }
 
@@ -284,6 +288,8 @@ def resolve_catalog_item(
                 "unit_price": None,
                 "ambiguous_unit": bool(detected_unit),
                 "detected_unit": detected_unit,
+                "substitution_required": False,
+                "substitution_reason": None,
                 "match_note": f"Not carried in catalog (non-catalog item: '{bad_kw}').",
             }
 
@@ -297,6 +303,8 @@ def resolve_catalog_item(
             "unit_price": None,
             "ambiguous_unit": bool(detected_unit),
             "detected_unit": detected_unit,
+            "substitution_required": False,
+            "substitution_reason": None,
             "match_note": "Not carried in catalog (only Paper party bags are carried).",
         }
 
@@ -313,6 +321,8 @@ def resolve_catalog_item(
             "unit_price": None,
             "ambiguous_unit": bool(detected_unit),
             "detected_unit": detected_unit,
+            "substitution_required": False,
+            "substitution_reason": None,
             "match_note": "No plain A3 paper SKU is carried in the catalog.",
         }
 
@@ -321,7 +331,14 @@ def resolve_catalog_item(
         if all(kw in lower for kw in keywords):
             entry = catalog_by_name[target_name]
             notes = [f"Mapped alias '{cleaned}' to catalog item '{target_name}'."]
+            substitution_required = False
+            substitution_reason: Optional[str] = None
             if target_name == "Cardstock" and "recycled" in lower:
+                substitution_required = True
+                substitution_reason = (
+                    "Exact recycled cardstock is not carried; standard Cardstock "
+                    "requires customer approval as a substitute before purchase or charging."
+                )
                 notes.append(
                     "Note: exact recycled cardstock SKU is unavailable; matched standard Cardstock."
                 )
@@ -329,8 +346,27 @@ def resolve_catalog_item(
                 target_name in {"Poster paper", "Large poster paper (24x36 inches)"}
                 and "poster board" in lower
             ):
+                substitution_required = True
+                substitution_reason = (
+                    f"Rigid poster board is not carried; {target_name} requires "
+                    "customer approval as a substitute before purchase or charging."
+                )
                 notes.append(
                     f"Note: material substitution — rigid poster board is not carried; matched {target_name}."
+                )
+            if target_name in {
+                "Paper plates",
+                "Paper cups",
+                "Disposable cups",
+                "Paper napkins",
+            } and any(spec in lower for spec in ("biodegradable", "compostable")):
+                substitution_required = True
+                substitution_reason = (
+                    f"Catalog does not verify a biodegradable/compostable specification "
+                    f"for {target_name}; customer approval is required before purchase or charging."
+                )
+                notes.append(
+                    f"Note: biodegradable/compostable specification is not confirmed for {target_name}."
                 )
             if target_name == "Cardstock" and any(
                 f in lower for f in ("glossy", "matte")
@@ -358,6 +394,8 @@ def resolve_catalog_item(
                 "unit_price": float(entry["unit_price"]),
                 "ambiguous_unit": bool(detected_unit),
                 "detected_unit": detected_unit,
+                "substitution_required": substitution_required,
+                "substitution_reason": substitution_reason,
                 "match_note": " ".join(notes),
             }
 
@@ -369,5 +407,7 @@ def resolve_catalog_item(
         "unit_price": None,
         "ambiguous_unit": bool(detected_unit),
         "detected_unit": detected_unit,
+        "substitution_required": False,
+        "substitution_reason": None,
         "match_note": f"No matching catalog item found for '{cleaned}'.",
     }

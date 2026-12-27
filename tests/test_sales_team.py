@@ -3686,7 +3686,8 @@ class TestOrchestratorPipeline(unittest.TestCase):
         )
         out = build_customer_response_from_context(ctx)
         self.assertIn("Order Status: Partially Fulfilled", out)
-        self.assertIn("200 x 200 balloons", out)
+        self.assertIn("200 x balloons", out)
+        self.assertNotIn("200 x 200 balloons", out)
         self.assertIn("Not carried in our catalog.", out)
         self.assertNotIn("sqlite", out.lower())
         self.assertNotIn("traceback", out.lower())
@@ -4307,7 +4308,8 @@ class TestOrchestratorPipeline(unittest.TestCase):
             self.assertAlmostEqual(out_df.loc[1, "cash_balance"], 45072.70, places=2)
             self.assertAlmostEqual(out_df.loc[1, "inventory_value"], 4920.30, places=2)
             self.assertIn("Order Status: Partially Fulfilled", out_df.loc[1, "response"])
-            self.assertIn("200 balloons", out_df.loc[1, "response"])
+            self.assertIn("200 x balloons", out_df.loc[1, "response"])
+            self.assertNotIn("200 x 200 balloons", out_df.loc[1, "response"])
             # Row 3: unchanged cash/inventory, clear rejection
             self.assertAlmostEqual(out_df.loc[2, "cash_balance"], 45072.70, places=2)
             self.assertIn("Order Status: Unable to Fulfill", out_df.loc[2, "response"])
@@ -4333,6 +4335,105 @@ class TestOrchestratorPipeline(unittest.TestCase):
             ps.get_orchestrator_agent = orig_orch_getter
             import shutil
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_material_substitutions_require_approval_and_renderer_dedups_qty_and_keeps_units(self):
+        catalog = self.backend.catalog_by_name
+        for phrase, exp_item in [
+            ("500 sheets of high-quality, recycled cardstock", "Cardstock"),
+            ('300 poster boards (24" x 36")', "Large poster paper (24x36 inches)"),
+            ("100 sheets of poster board", "Poster paper"),
+            ("500 paper plates (biodegradable)", "Paper plates"),
+        ]:
+            m = resolve_catalog_item(phrase, catalog)
+            self.assertTrue(m["matched"], phrase)
+            self.assertEqual(m["item_name"], exp_item, phrase)
+            self.assertTrue(m["substitution_required"], f"Expected substitution_required for {phrase}")
+            self.assertTrue(m["substitution_reason"], f"Expected substitution_reason for {phrase}")
+
+        # Place restock order must refuse items awaiting substitution approval.
+        sub_ctx = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                requested_quantities={"Glossy paper": 100},
+                substitution_approval_items={"Poster paper": 100},
+            )
+        )
+        blocked = place_restock_order(sub_ctx, "Poster paper", 100)
+        self.assertFalse(blocked["ordered"])
+        self.assertIn("approval", blocked["reason"].lower())
+
+        # Renderer deduplicates leading quantities, preserves packaging units, and shows needs approval.
+        r_ctx = OrderContext(
+            backend=self.backend,
+            request_date="2025-04-04",
+            deadline_date="2025-04-15",
+            ambiguous_unit_labels={"Standard copy paper": "reams", "Envelopes": "packets"},
+            substitution_reasons={
+                "Cardstock": "Exact recycled cardstock is not carried; standard Cardstock requires customer approval as a substitute before purchase or charging."
+            },
+            inventory_assessment=InventoryAssessment(
+                request_date="2025-04-04",
+                deadline_date="2025-04-15",
+                items=[
+                    ResolvedLineItem(
+                        requested_text="500 sheets of recycled cardstock",
+                        canonical_item_name="Cardstock",
+                        quantity=500,
+                        unit_price=0.15,
+                        status="needs_approval",
+                    ),
+                    ResolvedLineItem(
+                        requested_text="500 reams of printer paper",
+                        canonical_item_name="Standard copy paper",
+                        quantity=500,
+                        unit_price=0.04,
+                        status="ambiguous_unit",
+                    ),
+                    ResolvedLineItem(
+                        requested_text="50 packets of 100% recycled kraft paper envelopes",
+                        canonical_item_name="Envelopes",
+                        quantity=50,
+                        unit_price=0.05,
+                        status="ambiguous_unit",
+                    ),
+                    ResolvedLineItem(
+                        requested_text="5,000 sheets of A3 paper",
+                        canonical_item_name=None,
+                        quantity=5000,
+                        status="unavailable",
+                    ),
+                    ResolvedLineItem(
+                        requested_text="500 reams of cardboard for signage",
+                        canonical_item_name=None,
+                        quantity=500,
+                        status="unavailable",
+                    ),
+                    ResolvedLineItem(
+                        requested_text="10,000 tickets",
+                        canonical_item_name=None,
+                        quantity=10000,
+                        status="unavailable",
+                    ),
+                ],
+                has_fulfillable_items=False,
+                summary="Needs approval/clarification.",
+            ),
+            approved_quote_quantities={},
+        )
+        rendered = build_customer_response_from_context(r_ctx)
+        self.assertIn("Order Status: Unable to Fulfill", rendered)
+        self.assertIn("500 x Cardstock (needs approval)", rendered)
+        self.assertIn("customer approval", rendered.lower())
+        self.assertIn("'reams'", rendered)
+        self.assertIn("'packets'", rendered)
+        self.assertIn("5000 x sheets of A3 paper", rendered)
+        self.assertNotIn("5000 x 5,000", rendered)
+        self.assertIn("500 x reams of cardboard for signage", rendered)
+        self.assertNotIn("500 x 500", rendered)
+        self.assertIn("10000 x tickets", rendered)
+        self.assertNotIn("10000 x 10,000", rendered)
 
 
 if __name__ == "__main__":

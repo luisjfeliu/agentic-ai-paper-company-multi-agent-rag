@@ -14,6 +14,7 @@ from sales_team.agents.sales import (
     build_receipt_from_context,
 )
 from sales_team.catalog import (
+    detect_ambiguous_unit,
     extract_deadline_date,
     extract_request_date,
     normalize_date_str,
@@ -230,10 +231,51 @@ def _build_deterministic_pricing_note(
     )
 
 
-def _safe_inventory_decline_reason(status: str, canonical_item_name: Optional[str]) -> str:
+def _strip_leading_quantity(text: str, quantity: int) -> str:
+    """Strip a redundant leading quantity prefix matching ``quantity`` from display labels."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return cleaned
+    qty_int = int(quantity)
+    # Match exact plain or comma-formatted integer (never strip percentages or dimensions).
+    variants = sorted({str(qty_int), f"{qty_int:,}"}, key=len, reverse=True)
+    for token in variants:
+        pattern = re.compile(
+            rf"^\s*{re.escape(token)}(?!\s*%|\s*x\s*\d)(?:\s+x\s+|\s+)(?=[A-Za-z])",
+            re.IGNORECASE,
+        )
+        updated = pattern.sub("", cleaned, count=1).strip()
+        if updated and updated != cleaned:
+            return updated
+    return cleaned
+
+
+def _safe_inventory_decline_reason(
+    status: str,
+    canonical_item_name: Optional[str],
+    ctx: Optional[OrderContext] = None,
+    requested_text: str = "",
+) -> str:
     """Return a deterministic, customer-safe reason for an inventory-stage blocker."""
     if status == "ambiguous_unit":
+        unit = detect_ambiguous_unit(requested_text)
+        if not unit and ctx is not None and canonical_item_name:
+            unit = ctx.ambiguous_unit_labels.get(canonical_item_name)
+        if unit:
+            return (
+                f"Packaging unit ('{unit}') requires clarification before this item "
+                "can be quoted or ordered."
+            )
         return "Packaging unit requires clarification before this item can be quoted or ordered."
+    if status == "needs_approval":
+        if ctx is not None and canonical_item_name:
+            rec_reason = (ctx.substitution_reasons.get(canonical_item_name) or "").strip()
+            if rec_reason and _is_text_customer_safe(rec_reason, ctx):
+                return rec_reason
+        return (
+            "Requested material specification is not carried verbatim; substitute "
+            "requires customer approval before purchase or charging."
+        )
     if status == "deadline_missed":
         return "Cannot be supplied by the requested delivery deadline."
     if canonical_item_name is None:
@@ -362,16 +404,32 @@ def build_customer_response_from_context(ctx: OrderContext) -> str:
 
     if ctx.inventory_assessment is not None:
         for item in ctx.inventory_assessment.items:
-            if item.status in {"unavailable", "deadline_missed", "ambiguous_unit"}:
-                label = item.canonical_item_name or item.requested_text
+            if item.status in {
+                "unavailable",
+                "deadline_missed",
+                "ambiguous_unit",
+                "needs_approval",
+            }:
+                raw_label = item.canonical_item_name or item.requested_text
+                label = (
+                    raw_label
+                    if item.canonical_item_name
+                    else _strip_leading_quantity(raw_label, item.quantity)
+                )
                 safe_reason = _safe_inventory_decline_reason(
-                    item.status, item.canonical_item_name
+                    item.status,
+                    item.canonical_item_name,
+                    ctx=ctx,
+                    requested_text=item.requested_text,
                 )
                 status_label = item.status.replace("_", " ")
                 unfulfilled_lines.append(
                     f"- {item.quantity} x {label} ({status_label}): {safe_reason}"
                 )
                 seen_unfulfilled_text.add(item.requested_text.strip().lower())
+                seen_unfulfilled_text.add(
+                    _strip_leading_quantity(item.requested_text, item.quantity).lower()
+                )
                 if item.canonical_item_name:
                     seen_unfulfilled_text.add(item.canonical_item_name.strip().lower())
 
@@ -380,12 +438,17 @@ def build_customer_response_from_context(ctx: OrderContext) -> str:
         req_txt = str(raw_nc.get("requested_text", "")).strip()
         if not req_txt:
             continue
-        if req_txt.lower() not in seen_unfulfilled_text:
-            qty = int(raw_nc.get("quantity", 1))
+        qty = int(raw_nc.get("quantity", 1))
+        display_txt = _strip_leading_quantity(req_txt, qty)
+        if (
+            req_txt.lower() not in seen_unfulfilled_text
+            and display_txt.lower() not in seen_unfulfilled_text
+        ):
             unfulfilled_lines.append(
-                f"- {qty} x {req_txt} (unavailable): Not carried in our catalog."
+                f"- {qty} x {display_txt} (unavailable): Not carried in our catalog."
             )
             seen_unfulfilled_text.add(req_txt.lower())
+            seen_unfulfilled_text.add(display_txt.lower())
 
     # Add sales-stage declined / unattempted lines using tool-recorded reasons (never model prose).
     if receipt is not None:
@@ -518,6 +581,9 @@ def create_orchestrator_agent(
         catalog = ctx.deps.backend.catalog_by_name
         req_quantities: Dict[str, int] = {}
         ambig_quantities: Dict[str, int] = {}
+        ambig_labels: Dict[str, str] = {}
+        sub_quantities: Dict[str, int] = {}
+        sub_reasons: Dict[str, str] = {}
         non_catalog_lines: List[str] = []
         non_catalog_records: List[Dict[str, Any]] = []
 
@@ -529,6 +595,14 @@ def create_orchestrator_agent(
                     ambig_quantities[canon] = ambig_quantities.get(canon, 0) + int(
                         line.quantity
                     )
+                    if match.get("detected_unit"):
+                        ambig_labels[canon] = str(match["detected_unit"])
+                elif match.get("substitution_required"):
+                    sub_quantities[canon] = sub_quantities.get(canon, 0) + int(
+                        line.quantity
+                    )
+                    if match.get("substitution_reason"):
+                        sub_reasons[canon] = str(match["substitution_reason"])
                 else:
                     req_quantities[canon] = req_quantities.get(canon, 0) + int(
                         line.quantity
@@ -546,6 +620,9 @@ def create_orchestrator_agent(
 
         ctx.deps.requested_quantities = req_quantities
         ctx.deps.ambiguous_unit_items = ambig_quantities
+        ctx.deps.ambiguous_unit_labels = ambig_labels
+        ctx.deps.substitution_approval_items = sub_quantities
+        ctx.deps.substitution_reasons = sub_reasons
         ctx.deps.non_catalog_requests = non_catalog_records
 
         lines_desc = "\n".join(
@@ -558,6 +635,7 @@ def create_orchestrator_agent(
             f"Requested Lines (quantity | verbatim phrase):\n{lines_desc}\n"
             f"Authorized unambiguous catalog quantities: {req_quantities}\n"
             f"Ambiguous packaging-unit catalog items (report as status='ambiguous_unit', do NOT restock): {ambig_quantities}\n"
+            f"Material substitutions requiring customer approval (report as status='needs_approval', do NOT restock): {sub_quantities}\n"
             f"Unmatched non-catalog lines (set canonical_item_name=None, status='unavailable'): {non_catalog_lines}\n"
             "Assess every requested line accurately."
         )

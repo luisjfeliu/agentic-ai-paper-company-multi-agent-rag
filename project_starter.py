@@ -763,8 +763,8 @@ def run_test_scenarios():
             {
                 "request_id": idx + 1,
                 "request_date": request_date,
-                "cash_balance": current_cash,
-                "inventory_value": current_inventory,
+                "cash_balance": round(float(current_cash), 2),
+                "inventory_value": round(float(current_inventory), 2),
                 "response": response,
             }
         )

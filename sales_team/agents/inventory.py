@@ -38,6 +38,10 @@ Follow this exact workflow for every request:
    - If `ambiguous_unit` is True (e.g., "reams", "packets", "boxes", "box"), flag it
      with `status="ambiguous_unit"`, explain the unit clarification needed in `note`,
      and do NOT place a restock order for an ambiguous unit quantity.
+   - If `substitution_required` is True (e.g., recycled cardstock, rigid poster board,
+     or unverified biodegradable tableware), flag it with `status="needs_approval"`,
+     explain the substitute requiring customer approval in `note`, and do NOT place
+     a restock order until the customer approves the substitute.
    - Otherwise, call `check_item_stock(item_name=..., requested_quantity=<total_qty>)`
      with the exact catalog `item_name` and total requested quantity.
      Use `available_by_deadline` (not raw `current_stock` alone!) to verify whether
@@ -508,6 +512,22 @@ def place_restock_order(
                                 "unit and requires unit clarification before ordering."
                             ),
                         }
+                    if (
+                        ctx.deps.substitution_approval_items
+                        and item_name in ctx.deps.substitution_approval_items
+                    ):
+                        return {
+                            "ordered": False,
+                            "item_name": item_name,
+                            "quantity": 0,
+                            "cost": 0.0,
+                            "new_stock": current,
+                            "estimated_delivery_date": None,
+                            "reason": (
+                                f"Rejected restock: '{item_name}' requires customer "
+                                "approval for an unsupported material requirement before ordering."
+                            ),
+                        }
                     return {
                         "ordered": False,
                         "item_name": item_name,
@@ -707,7 +727,7 @@ def validate_inventory_output(
                     f"not {line.unit_price}."
                 )
             if (
-                line.status != "ambiguous_unit"
+                line.status not in {"ambiguous_unit", "needs_approval"}
                 and line.canonical_item_name not in ctx.deps.checked_items
             ):
                 raise ModelRetry(
@@ -720,11 +740,11 @@ def validate_inventory_output(
                 "without a valid canonical_item_name."
             )
 
-        if line.status == "ambiguous_unit" and (
+        if line.status in {"ambiguous_unit", "needs_approval"} and (
             line.restock_ordered or line.restock_qty != 0
         ):
             raise ModelRetry(
-                f"Line '{line.requested_text}' with status='ambiguous_unit' must not "
+                f"Line '{line.requested_text}' with status='{line.status}' must not "
                 "have restock_ordered=True or non-zero restock_qty."
             )
 
@@ -797,12 +817,14 @@ def validate_inventory_output(
                 )
 
     # Reconcile output against authoritative requested_quantities (and
-    # ambiguous_unit_items when separated by the orchestrator).
+    # ambiguous_unit_items / substitution_approval_items when separated).
     if ctx.deps.requested_quantities is not None:
         output_totals_by_item: Dict[str, int] = {}
         ambiguous_totals_by_item: Dict[str, int] = {}
+        substitution_totals_by_item: Dict[str, int] = {}
         declined_statuses_by_item: Dict[str, str] = {}
         separate_ambiguous = ctx.deps.ambiguous_unit_items is not None
+        separate_substitutions = ctx.deps.substitution_approval_items is not None
         for line in output.items:
             if line.canonical_item_name:
                 if separate_ambiguous and line.status == "ambiguous_unit":
@@ -817,6 +839,21 @@ def validate_inventory_output(
                     )
                     continue
 
+                if separate_substitutions and line.status == "needs_approval":
+                    if (
+                        line.canonical_item_name
+                        not in ctx.deps.substitution_approval_items
+                    ):
+                        raise ModelRetry(
+                            f"Item '{line.canonical_item_name}' is not listed as a "
+                            "substitution requiring customer approval."
+                        )
+                    substitution_totals_by_item[line.canonical_item_name] = (
+                        substitution_totals_by_item.get(line.canonical_item_name, 0)
+                        + int(line.quantity)
+                    )
+                    continue
+
                 if line.canonical_item_name not in ctx.deps.requested_quantities:
                     if (
                         separate_ambiguous
@@ -825,6 +862,15 @@ def validate_inventory_output(
                         raise ModelRetry(
                             f"Item '{line.canonical_item_name}' has an ambiguous packaging "
                             "unit and must be reported with status='ambiguous_unit'."
+                        )
+                    if (
+                        separate_substitutions
+                        and line.canonical_item_name
+                        in ctx.deps.substitution_approval_items
+                    ):
+                        raise ModelRetry(
+                            f"Item '{line.canonical_item_name}' requires customer approval "
+                            "for a material substitute and must be reported with status='needs_approval'."
                         )
                     raise ModelRetry(
                         f"Item '{line.canonical_item_name}' is not in the authorized "
@@ -845,6 +891,15 @@ def validate_inventory_output(
                     raise ModelRetry(
                         f"Ambiguous-unit item '{amb_item}' requires {int(amb_qty)} units "
                         f"with status='ambiguous_unit', but output accounted for {got_amb}."
+                    )
+
+        if separate_substitutions:
+            for sub_item, sub_qty in ctx.deps.substitution_approval_items.items():
+                got_sub = substitution_totals_by_item.get(sub_item, 0)
+                if got_sub != int(sub_qty):
+                    raise ModelRetry(
+                        f"Substitution-approval item '{sub_item}' requires {int(sub_qty)} units "
+                        f"with status='needs_approval', but output accounted for {got_sub}."
                     )
 
         for req_item, req_qty in ctx.deps.requested_quantities.items():

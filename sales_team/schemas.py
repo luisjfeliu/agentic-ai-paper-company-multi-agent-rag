@@ -49,7 +49,12 @@ class ResolvedLineItem(BaseModel):
     restock_ordered: bool = False
     estimated_delivery_date: Optional[str] = None
     status: Literal[
-        "in_stock", "restocked", "unavailable", "deadline_missed", "ambiguous_unit"
+        "in_stock",
+        "restocked",
+        "unavailable",
+        "deadline_missed",
+        "ambiguous_unit",
+        "needs_approval",
     ]
     note: str = ""
 
@@ -139,6 +144,9 @@ class OrderContext:
     customer_context: str = ""
     requested_quantities: Optional[Dict[str, int]] = None
     ambiguous_unit_items: Optional[Dict[str, int]] = None
+    ambiguous_unit_labels: Dict[str, str] = field(default_factory=dict)
+    substitution_approval_items: Optional[Dict[str, int]] = None
+    substitution_reasons: Dict[str, str] = field(default_factory=dict)
     approved_quote_quantities: Optional[Dict[str, int]] = None
     approved_sale_lines: Optional[Dict[str, Dict[str, Any]]] = None
     inventory_assessment: Optional[InventoryAssessment] = None
