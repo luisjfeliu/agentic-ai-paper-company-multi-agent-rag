@@ -1,6 +1,10 @@
 """Modular multi-agent sales and inventory package for Beaver's Choice."""
 
-from sales_team.agents import create_inventory_agent, create_quoting_agent
+from sales_team.agents import (
+    create_inventory_agent,
+    create_quoting_agent,
+    create_sales_fulfillment_agent,
+)
 from sales_team.catalog import (
     find_canonical_name,
     get_min_stock_level,
@@ -9,6 +13,8 @@ from sales_team.catalog import (
 )
 from sales_team.config import DEFAULT_MODEL_NAME, DEFAULT_OPENAI_BASE_URL, build_model
 from sales_team.schemas import (
+    FulfillmentLineResult,
+    FulfillmentReceipt,
     InventoryAssessment,
     OrderContext,
     PaperCompanyBackend,
@@ -21,6 +27,8 @@ from sales_team.schemas import (
 __all__ = [
     "DEFAULT_MODEL_NAME",
     "DEFAULT_OPENAI_BASE_URL",
+    "FulfillmentLineResult",
+    "FulfillmentReceipt",
     "InventoryAssessment",
     "OrderContext",
     "PaperCompanyBackend",
@@ -31,6 +39,7 @@ __all__ = [
     "build_model",
     "create_inventory_agent",
     "create_quoting_agent",
+    "create_sales_fulfillment_agent",
     "find_canonical_name",
     "get_min_stock_level",
     "normalize_date_str",

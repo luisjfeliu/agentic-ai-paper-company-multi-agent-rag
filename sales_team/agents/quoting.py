@@ -380,15 +380,18 @@ def validate_quote_output(
                 "verbatim from calculate_itemized_quote."
             )
 
-    if ctx.deps.approved_quote_quantities:
-        quoted_map: Dict[str, int] = {}
-        for item in output.items:
-            if item.item_name in quoted_map:
-                raise ModelRetry(
-                    f"Duplicate canonical item line '{item.item_name}' is not allowed in "
-                    "QuoteProposal; combine quantities per SKU."
-                )
-            quoted_map[item.item_name] = int(item.quantity)
+    # Always reject duplicate canonical item lines regardless of approval context.
+    quoted_map: Dict[str, int] = {}
+    for item in output.items:
+        if item.item_name in quoted_map:
+            raise ModelRetry(
+                f"Duplicate canonical item line '{item.item_name}' is not allowed in "
+                "QuoteProposal; combine quantities per SKU."
+            )
+        quoted_map[item.item_name] = int(item.quantity)
+
+    # Distinguish None (uninitialized direct call) from {} (explicitly empty approval).
+    if ctx.deps.approved_quote_quantities is not None:
         if quoted_map != {
             k: int(v) for k, v in ctx.deps.approved_quote_quantities.items()
         }:

@@ -597,6 +597,7 @@ from sales_team import (
     build_model,
     create_inventory_agent,
     create_quoting_agent,
+    create_sales_fulfillment_agent,
 )
 
 backend = PaperCompanyBackend(
@@ -615,6 +616,7 @@ backend = PaperCompanyBackend(
 _llm_model = None
 _inventory_agent = None
 _quoting_agent = None
+_sales_fulfillment_agent = None
 
 
 def get_model():
@@ -641,7 +643,14 @@ def get_quoting_agent():
     return _quoting_agent
 
 
-# sales_fulfillment_agent getter added in S06
+def get_sales_fulfillment_agent():
+    """Lazily initialize and cache the Sales / Fulfillment Agent (S06)."""
+    global _sales_fulfillment_agent
+    if _sales_fulfillment_agent is None:
+        _sales_fulfillment_agent = create_sales_fulfillment_agent(get_model())
+    return _sales_fulfillment_agent
+
+
 # orchestrator_agent getter added in S07
 
 

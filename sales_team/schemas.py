@@ -35,12 +35,15 @@ class OrderContext:
     deadline_date: Optional[str] = None
     customer_context: str = ""
     requested_quantities: Optional[Dict[str, int]] = None
-    approved_quote_quantities: Dict[str, int] = field(default_factory=dict)
+    approved_quote_quantities: Optional[Dict[str, int]] = None
+    approved_sale_lines: Optional[Dict[str, Dict[str, Any]]] = None
     restocked_items: Dict[str, int] = field(default_factory=dict)
     restock_receipts: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     checked_items: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    committed_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     last_quote_calculation: Optional[Dict[str, Any]] = None
     historical_quotes_checked: bool = False
+    financial_health_checked: bool = False
 
 
 class ResolvedLineItem(BaseModel):
@@ -109,3 +112,29 @@ class QuoteProposal(BaseModel):
     final_total: float
     discount_rationale: str
     historical_reference_note: str = ""
+
+
+class FulfillmentLineResult(BaseModel):
+    """Result of attempting to finalize a single sales line item."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    item_name: str
+    quantity: int = Field(gt=0)
+    total_price: float = Field(ge=0.0)
+    committed: bool
+    remaining_stock: Optional[int] = Field(default=None, ge=0)
+    reason: str = ""
+
+
+class FulfillmentReceipt(BaseModel):
+    """Structured output returned by the Sales / Fulfillment Agent."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    status: Literal["fulfilled", "partially_fulfilled", "rejected"]
+    lines: List[FulfillmentLineResult]
+    total_charged: float = Field(ge=0.0)
+    expected_delivery_date: Optional[str] = None
+    customer_summary: str
+    declined_items_summary: str = ""
