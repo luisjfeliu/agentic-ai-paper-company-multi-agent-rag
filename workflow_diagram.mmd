@@ -40,11 +40,11 @@ flowchart TB
     %% ── WORKER BAND: Inventory (2) | Quoting (3) | Sales (4) ──────────────────
     subgraph INV_BOX["2. Inventory Agent (inventory_agent)"]
         direction TB
-        INV["<div style='text-align:left; min-width:310px'><b>Role: Catalog, Stock, Lead Times & Restocking</b><br/>• Maps phrasing to exact paper_supplies names<br/>• Flags non-catalog items & missed deadlines<br/>• Places cash-checked stock_orders only</div>"]
+        INV["<div style='text-align:left; min-width:310px'><b>Role: Catalog, Stock, Lead Times & Restocking</b><br/>• Maps phrasing to exact paper_supplies names<br/>• Flags non-catalog, ambiguous_unit & needs_approval<br/>• Places cash-checked stock_orders only</div>"]
 
         T_INV1["<div style='text-align:left; min-width:290px'><b>Tool: lookup_catalog_and_inventory</b><br/>Purpose: Resolve catalog & positive stock<br/>Helper: <b>get_all_inventory(as_of_date)</b> + paper_supplies<br/>I/O: (item_queries, date) → {catalog_matches, stock_map}</div>"]
 
-        T_INV2["<div style='text-align:left; min-width:290px'><b>Tool: check_item_stock</b><br/>Purpose: Exact stock & min_stock_level for 1 item<br/>Helper: <b>get_stock_level(item_name, as_of_date)</b><br/>I/O: (item_name, as_of_date) → {stock, min_level}</div>"]
+        T_INV2["<div style='text-align:left; min-width:290px'><b>Tool: check_item_stock</b><br/>Purpose: Dated availability, earliest date & min stock<br/>Helpers: <b>get_stock_level(item, as_of_date)</b>,<br/><b>get_supplier_delivery_date(date, qty)</b><br/>I/O: (item, qty) → {available_by_deadline, earliest_date, min}</div>"]
 
         T_INV3["<div style='text-align:left; min-width:290px'><b>Tool: estimate_restock_delivery</b><br/>Purpose: Supplier arrival date vs. deadline<br/>Helper: <b>get_supplier_delivery_date(date, qty)</b><br/>I/O: (request_date, qty) → {estimated_delivery_date}</div>"]
 

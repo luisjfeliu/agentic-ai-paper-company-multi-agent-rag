@@ -91,14 +91,13 @@ Run the offline regression suite (no API key required):
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Run the full 20-request evaluation from a fresh database to regenerate `test_results.csv`:
+Run the full 20-request evaluation to regenerate `test_results.csv`:
 
 ```bash
-rm -f munder_difflin.db*
 .venv/bin/python project_starter.py
 ```
 
-(Or prefix `LLM_PROVIDER=gemini LLM_MODEL=gemini-helium` when using the optional Gemini override.)
+> **Note:** `run_test_scenarios()` calls `init_database(db_engine)`, which resets the database tables in `munder_difflin.db` to the initial `seed=137` snapshot and overwrites `test_results.csv`. (Or prefix `LLM_PROVIDER=gemini LLM_MODEL=gemini-helium` when using the optional Gemini override.)
 
 ---
 
@@ -106,5 +105,5 @@ rm -f munder_difflin.db*
 
 - **Rubric compliance:** 4 agents (≤ 5 max), all 7 starter helpers wrapped in active tools, modular well-documented architecture, `test_results.csv` with all 20 requests (`16` with sales, `14` changing net cash, `7` Fulfilled, `9` Partially Fulfilled, `4` Unable to Fulfill), zero overselling, zero privacy/secret leaks, and self-contained [`reflection_report.md`](reflection_report.md).
 - **Latest evaluation metrics:** cash `$45,059.70 → $44,968.80` (`-$90.90`), full 46-SKU inventory `$4,940.30 → $4,699.60` (`-$240.70`), total assets `$50,000.00 → $49,668.40` (`-$331.60`, matching total bulk/rounding discounts under the starter single-price-column model).
-- **Architecture decision:** Keeps original starter helpers untouched in `project_starter.py` while organizing new agent/tool logic in `sales_team/` (aligned with the rubric's modularity guidance).
+- **Architecture decision:** Keeps original starter helpers untouched in `project_starter.py` while organizing new agent/tool logic in `sales_team/` (following the rubric's modularity guidance). Note that this intentionally deviates from the *Project Overview* (p. 2) wording requesting a single Python file; verify the submission portal accepts the `sales_team/` package alongside `project_starter.py`.
 - **Secrets hygiene:** `.env` and `munder_difflin.db*` are git-ignored; zero API keys appear in tracked files or git history.
