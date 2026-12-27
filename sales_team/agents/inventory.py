@@ -219,9 +219,8 @@ def evaluate_post_restock_availability(
     - subsequent sales cannot leave a stale receipt overselling inventory, and
     - optional low-stock top-ups arriving after a deadline do not block in-stock orders.
     """
-    pre_current = int(receipt["pre_restock_current_stock"]) - max(
-        0, int(intervening_sales)
-    )
+    pre_current = int(receipt["pre_restock_current_stock"])
+    intervening = max(0, int(intervening_sales))
     pre_pending = list(receipt["pre_restock_pending_deliveries"])
     ordered_qty = int(receipt["quantity_ordered"])
     ordered_arrival = str(receipt["arrival_date"])
@@ -232,12 +231,14 @@ def evaluate_post_restock_availability(
         )
         base_avail = max(0, pre_current - arriving_after)
         new_avail = ordered_qty if date_str >= ordered_arrival else 0
-        return base_avail + new_avail
+        # Subtract intervening sales from combined dated availability so a
+        # clamped negative prior balance cannot make the new batch reusable.
+        return max(0, base_avail + new_avail - intervening)
 
     available_by_deadline = (
         _total_avail_on(deadline_date)
         if deadline_date is not None
-        else max(0, pre_current) + ordered_qty
+        else max(0, max(0, pre_current) + ordered_qty - intervening)
     )
 
     candidate_dates = sorted(

@@ -42,6 +42,7 @@ class OrderContext:
     checked_items: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     committed_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     declined_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    uncertain_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     last_quote_calculation: Optional[Dict[str, Any]] = None
     historical_quotes_checked: bool = False
     financial_health_checked: bool = False
