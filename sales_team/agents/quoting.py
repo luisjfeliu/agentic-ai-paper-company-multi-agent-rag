@@ -381,7 +381,14 @@ def validate_quote_output(
             )
 
     if ctx.deps.approved_quote_quantities:
-        quoted_map = {item.item_name: int(item.quantity) for item in output.items}
+        quoted_map: Dict[str, int] = {}
+        for item in output.items:
+            if item.item_name in quoted_map:
+                raise ModelRetry(
+                    f"Duplicate canonical item line '{item.item_name}' is not allowed in "
+                    "QuoteProposal; combine quantities per SKU."
+                )
+            quoted_map[item.item_name] = int(item.quantity)
         if quoted_map != {
             k: int(v) for k, v in ctx.deps.approved_quote_quantities.items()
         }:

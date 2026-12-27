@@ -569,6 +569,275 @@ class TestInventoryHardening(unittest.TestCase):
             with self.assertRaises(UnexpectedModelBehavior):
                 agent.run_sync("A4 paper", deps=ctx)
 
+    def test_mixed_incoming_delivery_dates_prevent_premature_promise(self):
+        from pydantic_ai import UnexpectedModelBehavior
+
+        # Initial A4 stock: 272. Apr 1: buy 185 (arrives Apr 5), sell 322 -> 135 remaining arriving Apr 5.
+        self.backend.create_transaction("A4 paper", "stock_orders", 185, 9.25, "2025-04-01")
+        self.backend.create_transaction("A4 paper", "sales", 322, 16.10, "2025-04-01")
+
+        # Customer B asks Apr 2 for 185 A4 due Apr 5, buys 50 arriving Apr 3.
+        # Full 185 is only available Apr 5 (135 Apr 5 + 50 Apr 3), NOT Apr 3!
+        def _mk_mixed(promised_date: str):
+            def _fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                done = [
+                    p.tool_name
+                    for m in messages
+                    for p in m.parts
+                    if getattr(p, "part_kind", None) == "tool-return"
+                ]
+                if "check_item_stock" not in done:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="check_item_stock",
+                                args={"item_name": "A4 paper", "requested_quantity": 185},
+                                tool_call_id="m_chk",
+                            )
+                        ]
+                    )
+                if "place_restock_order" not in done:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="place_restock_order",
+                                args={"item_name": "A4 paper", "quantity": 50},
+                                tool_call_id="m_ord",
+                            )
+                        ]
+                    )
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "request_date": "2025-04-02",
+                                "deadline_date": "2025-04-05",
+                                "items": [
+                                    {
+                                        "requested_text": "185 A4 paper",
+                                        "canonical_item_name": "A4 paper",
+                                        "quantity": 185,
+                                        "unit_price": 0.05,
+                                        "on_hand_stock": 135,
+                                        "restock_qty": 50,
+                                        "restock_ordered": True,
+                                        "estimated_delivery_date": promised_date,
+                                        "status": "restocked",
+                                        "note": "Mixed batch.",
+                                    }
+                                ],
+                                "has_fulfillable_items": True,
+                                "summary": "Mixed batch.",
+                            },
+                        )
+                    ]
+                )
+
+            return _fn
+
+        # Apr 3 must be REJECTED
+        ctx_early = OrderContext(
+            backend=self.backend,
+            request_date="2025-04-02",
+            deadline_date="2025-04-05",
+            requested_quantities={"A4 paper": 185},
+        )
+        with self.assertRaises(UnexpectedModelBehavior):
+            create_inventory_agent(FunctionModel(_mk_mixed("2025-04-03"))).run_sync(
+                "185 A4 paper", deps=ctx_early
+            )
+
+        # Fresh DB: Apr 5 must be ACCEPTED
+        b2, p2 = _make_isolated_backend()
+        try:
+            b2.create_transaction("A4 paper", "stock_orders", 185, 9.25, "2025-04-01")
+            b2.create_transaction("A4 paper", "sales", 322, 16.10, "2025-04-01")
+            ctx_ok = OrderContext(
+                backend=b2,
+                request_date="2025-04-02",
+                deadline_date="2025-04-05",
+                requested_quantities={"A4 paper": 185},
+            )
+            out = create_inventory_agent(FunctionModel(_mk_mixed("2025-04-05"))).run_sync(
+                "185 A4 paper", deps=ctx_ok
+            ).output
+            self.assertEqual(out.items[0].estimated_delivery_date, "2025-04-05")
+        finally:
+            b2.db_engine.dispose()
+            if os.path.exists(p2):
+                os.remove(p2)
+
+    def test_optional_replenishment_after_deadline_does_not_block_in_stock(self):
+        # Drop A4 paper to 100 (< min 135). Customer wants 80 due Apr 2; replenishment arrives later.
+        self.backend.create_transaction("A4 paper", "sales", 172, 8.60, "2025-04-01")
+
+        def repl_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "check_item_stock" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="check_item_stock",
+                            args={"item_name": "A4 paper", "requested_quantity": 80},
+                            tool_call_id="r_chk",
+                        )
+                    ]
+                )
+            if "place_restock_order" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="place_restock_order",
+                            args={"item_name": "A4 paper", "quantity": 50, "is_replenishment": True},
+                            tool_call_id="r_top",
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "request_date": "2025-04-01",
+                            "deadline_date": "2025-04-01",
+                            "items": [
+                                {
+                                    "requested_text": "80 A4 paper",
+                                    "canonical_item_name": "A4 paper",
+                                    "quantity": 80,
+                                    "unit_price": 0.05,
+                                    "on_hand_stock": 100,
+                                    "restock_qty": 50,
+                                    "restock_ordered": True,
+                                    "estimated_delivery_date": "2025-04-01",
+                                    "status": "in_stock",
+                                    "note": "In stock; low-stock replenishment placed separately.",
+                                }
+                            ],
+                            "has_fulfillable_items": True,
+                            "summary": "Fulfilled from stock with replenishment.",
+                        },
+                    )
+                ]
+            )
+
+        ctx = OrderContext(
+            backend=self.backend,
+            request_date="2025-04-01",
+            deadline_date="2025-04-01",
+            requested_quantities={"A4 paper": 80},
+        )
+        out = create_inventory_agent(FunctionModel(repl_model)).run_sync(
+            "80 A4 paper due Apr 1", deps=ctx
+        ).output
+        self.assertTrue(out.has_fulfillable_items)
+        self.assertEqual(out.items[0].estimated_delivery_date, "2025-04-01")
+
+    def test_extra_unauthorized_item_empty_order_and_unchecked_restock_qty(self):
+        from pydantic_ai import UnexpectedModelBehavior
+
+        # 1. Extra canonical item (Glossy paper) rejected when only A4 paper requested.
+        def extra_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(
+                getattr(p, "part_kind", None) == "tool-return"
+                for m in messages
+                for p in m.parts
+            ):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="check_item_stock",
+                            args={"item_name": "A4 paper", "requested_quantity": 100},
+                            tool_call_id="c1",
+                        ),
+                        ToolCallPart(
+                            tool_name="check_item_stock",
+                            args={"item_name": "Glossy paper", "requested_quantity": 100},
+                            tool_call_id="c2",
+                        ),
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "request_date": "2025-04-01",
+                            "deadline_date": "2025-04-15",
+                            "items": [
+                                {
+                                    "requested_text": "100 A4 paper",
+                                    "canonical_item_name": "A4 paper",
+                                    "quantity": 100,
+                                    "unit_price": 0.05,
+                                    "on_hand_stock": 272,
+                                    "restock_qty": 0,
+                                    "restock_ordered": False,
+                                    "estimated_delivery_date": "2025-04-01",
+                                    "status": "in_stock",
+                                    "note": "ok",
+                                },
+                                {
+                                    "requested_text": "100 Glossy paper",
+                                    "canonical_item_name": "Glossy paper",
+                                    "quantity": 100,
+                                    "unit_price": 0.20,
+                                    "on_hand_stock": 587,
+                                    "restock_qty": 0,
+                                    "restock_ordered": False,
+                                    "estimated_delivery_date": "2025-04-01",
+                                    "status": "in_stock",
+                                    "note": "unrequested!",
+                                },
+                            ],
+                            "has_fulfillable_items": True,
+                            "summary": "extra item",
+                        },
+                    )
+                ]
+            )
+
+        ctx_extra = OrderContext(
+            backend=self.backend,
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            requested_quantities={"A4 paper": 100},
+        )
+        with self.assertRaises(UnexpectedModelBehavior):
+            create_inventory_agent(FunctionModel(extra_model)).run_sync(
+                "100 A4 paper", deps=ctx_extra
+            )
+
+        # 2. Explicitly empty requested_quantities={} rejects restock purchases.
+        ctx_empty = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                requested_quantities={},
+            )
+        )
+        self.assertFalse(place_restock_order(ctx_empty, "Flyers", 100)["ordered"])
+
+        # 3. Calling check_item_stock without requested_quantity does NOT truncate a 500-unit restock to 1.
+        ctx_default = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+            )
+        )
+        check_item_stock(ctx_default, "Poster paper")
+        res = place_restock_order(ctx_default, "Poster paper", 500)
+        self.assertTrue(res["ordered"])
+        self.assertEqual(res["quantity"], 500)
+
     def test_affordability_fallback_drops_optional_buffer(self):
         # Drain cash down to $3.00 via a dummy stock order on another item.
         cash_now = self.backend.get_cash_balance("2025-04-01")
@@ -1232,6 +1501,77 @@ class TestQuotingHardening(unittest.TestCase):
         )
         with self.assertRaises(UnexpectedModelBehavior):
             agent.run_sync("Quote 322 A4 paper", deps=ctx)
+
+    def test_quoting_validator_rejects_duplicate_lines(self):
+        from pydantic_ai import UnexpectedModelBehavior
+
+        def dup_quote_model(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> ModelResponse:
+            if not any(
+                getattr(p, "part_kind", None) == "tool-return"
+                for m in messages
+                for p in m.parts
+            ):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="find_historical_quotes",
+                            args={"search_terms": ["poster"]},
+                            tool_call_id="h1",
+                        ),
+                        ToolCallPart(
+                            tool_name="calculate_itemized_quote",
+                            args={
+                                "line_items": [
+                                    {"item_name": "Poster paper", "quantity": 50},
+                                    {"item_name": "Poster paper", "quantity": 50},
+                                ]
+                            },
+                            tool_call_id="q1",
+                        ),
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "items": [
+                                {
+                                    "item_name": "Poster paper",
+                                    "quantity": 50,
+                                    "unit_price": 0.25,
+                                    "line_subtotal": 12.5,
+                                    "discounted_line_total": 12.5,
+                                },
+                                {
+                                    "item_name": "Poster paper",
+                                    "quantity": 50,
+                                    "unit_price": 0.25,
+                                    "line_subtotal": 12.5,
+                                    "discounted_line_total": 12.5,
+                                },
+                            ],
+                            "subtotal": 25.0,
+                            "discount_pct": 0.0,
+                            "discount_amount": 0.0,
+                            "final_total": 25.0,
+                            "discount_rationale": "Standard.",
+                            "historical_reference_note": "Checked.",
+                        },
+                    )
+                ]
+            )
+
+        agent = create_quoting_agent(FunctionModel(dup_quote_model))
+        ctx = OrderContext(
+            backend=self.backend,
+            request_date="2025-04-01",
+            approved_quote_quantities={"Poster paper": 50},
+        )
+        with self.assertRaises(UnexpectedModelBehavior):
+            agent.run_sync("Quote 50 Poster paper", deps=ctx)
 
 
 if __name__ == "__main__":

@@ -34,7 +34,7 @@ class OrderContext:
     request_date: str
     deadline_date: Optional[str] = None
     customer_context: str = ""
-    requested_quantities: Dict[str, int] = field(default_factory=dict)
+    requested_quantities: Optional[Dict[str, int]] = None
     approved_quote_quantities: Dict[str, int] = field(default_factory=dict)
     restocked_items: Dict[str, int] = field(default_factory=dict)
     restock_receipts: Dict[str, Dict[str, Any]] = field(default_factory=dict)
