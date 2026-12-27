@@ -1,0 +1,166 @@
+request_id,request_date,cash_balance,inventory_value,response
+1,2025-04-01,45124.7,4875.3,"Order Status: Fulfilled
+Confirmed items:
+- 200 x Glossy paper ($0.20/unit): $40.00
+- 100 x Cardstock ($0.15/unit): $15.00
+- 100 x Colored paper ($0.10/unit): $10.00
+Pricing note: Standard catalog pricing applied to fulfilled items (400 units, $65.00 subtotal).
+Total charged: $65.00
+Expected delivery date: 2025-04-01"
+2,2025-04-03,45117.7,4875.3,"Order Status: Partially Fulfilled
+Confirmed items:
+- 500 x Poster paper ($0.25/unit): $118.75
+- 300 x Party streamers ($0.05/unit): $14.25
+Pricing note: Applied 5% bulk discount on fulfilled items (800 units, $140.00 subtotal): $7.00 saved (total $133.00).
+Total charged: $133.00
+Expected delivery date: 2025-04-07
+Unfulfilled items / clarifications needed:
+- 200 x 200 balloons (unavailable): Not carried in our catalog."
+3,2025-04-04,45074.55,4868.45,"Order Status: Partially Fulfilled
+Confirmed items:
+- 10000 x A4 paper ($0.05/unit): $450.00
+Pricing note: Applied 10% bulk discount on fulfilled items (10000 units, $500.00 subtotal): $50.00 saved (total $450.00).
+Total charged: $450.00
+Expected delivery date: 2025-04-15
+Unfulfilled items / clarifications needed:
+- 5000 x 5,000 sheets of A3 paper (unavailable): Not carried in our catalog.
+- 500 x Standard copy paper (ambiguous unit): Packaging unit requires clarification before this item can be quoted or ordered."
+4,2025-04-05,45122.1,4816.4,"Order Status: Fulfilled
+Confirmed items:
+- 500 x Cardstock ($0.15/unit): $71.14
+- 250 x A4 paper ($0.05/unit): $11.86
+Pricing note: Applied 5% bulk discount on fulfilled items (750 units, $87.50 subtotal): $4.38 bulk discount plus $0.12 whole-dollar rounding adjustment, saving $4.50 total.
+Total charged: $83.00
+Expected delivery date: 2025-04-09"
+5,2025-04-05,45161.1,4766.4,"Order Status: Fulfilled
+Confirmed items:
+- 500 x Colored paper ($0.10/unit): $45.93
+- 300 x Cardstock ($0.15/unit): $41.33
+- 200 x Decorative adhesive tape (washi tape) ($0.20/unit): $36.74
+Pricing note: Applied 8% bulk discount on fulfilled items (1000 units, $135.00 subtotal): $10.80 bulk discount plus $0.20 whole-dollar rounding adjustment, saving $11.00 total.
+Total charged: $124.00
+Expected delivery date: 2025-04-09"
+6,2025-04-06,45154.1,4766.4,"Order Status: Fulfilled
+Confirmed items:
+- 500 x Construction paper ($0.07/unit): $31.82
+- 300 x Standard copy paper ($0.04/unit): $10.91
+- 200 x Cardstock ($0.15/unit): $27.27
+Pricing note: Applied 8% bulk discount on fulfilled items (1000 units, $77.00 subtotal): $6.16 bulk discount plus $0.84 whole-dollar rounding adjustment, saving $7.00 total.
+Total charged: $70.00
+Expected delivery date: 2025-04-15"
+7,2025-04-07,45453.1,4418.4,"Order Status: Fulfilled
+Confirmed items:
+- 500 x Glossy paper ($0.20/unit): $91.97
+- 1000 x Matte paper ($0.18/unit): $165.54
+- 300 x Large poster paper (24x36 inches) ($1.00/unit): $275.90
+- 200 x Cardstock ($0.15/unit): $27.59
+Pricing note: Applied 8% bulk discount on fulfilled items (2000 units, $610.00 subtotal): $48.80 bulk discount plus $0.20 whole-dollar rounding adjustment, saving $49.00 total.
+Total charged: $561.00
+Expected delivery date: 2025-04-15"
+8,2025-04-07,45385.6,4413.9,"Order Status: Fulfilled
+Confirmed items:
+- 500 x Glossy paper ($0.20/unit): $90.00
+- 1000 x Matte paper ($0.18/unit): $162.00
+- 2000 x Colored paper ($0.10/unit): $180.00
+- 3000 x Recycled paper ($0.08/unit): $216.00
+Pricing note: Applied 10% bulk discount on fulfilled items (6500 units, $720.00 subtotal): $72.00 saved (total $648.00).
+Total charged: $648.00
+Expected delivery date: 2025-04-15"
+9,2025-04-07,45385.600000000006,4413.9,"Order Status: Partially Fulfilled
+Confirmed items:
+- 100 x Glossy paper ($0.20/unit): $20.00
+Pricing note: Standard catalog pricing applied to fulfilled items (100 units, $20.00 subtotal).
+Total charged: $20.00
+Expected delivery date: 2025-04-08
+Unfulfilled items / clarifications needed:
+- 200 x A4 paper (deadline missed): Cannot be supplied by the requested delivery deadline.
+- 50 x Envelopes (ambiguous unit): Packaging unit requires clarification before this item can be quoted or ordered."
+13,2025-04-08,45385.600000000006,4413.9,"Order Status: Unable to Fulfill
+No items were committed and no charge was made.
+Unfulfilled items / clarifications needed:
+- 500 x A4 paper (deadline missed): Cannot be supplied by the requested delivery deadline.
+- 200 x Cardstock (deadline missed): Cannot be supplied by the requested delivery deadline."
+12,2025-04-08,45383.00000000001,4413.9,"Order Status: Fulfilled
+Confirmed items:
+- 200 x Cardstock ($0.15/unit): $28.50
+- 500 x Standard copy paper ($0.04/unit): $19.00
+- 100 x Paper napkins ($0.02/unit): $1.90
+Pricing note: Applied 5% bulk discount on fulfilled items (800 units, $52.00 subtotal): $2.60 saved (total $49.40).
+Total charged: $49.40
+Expected delivery date: 2025-04-15"
+10,2025-04-08,45375.00000000001,4413.9,"Order Status: Fulfilled
+Confirmed items:
+- 500 x Glossy paper ($0.20/unit): $94.48
+- 300 x Cardstock ($0.15/unit): $42.52
+Pricing note: Applied 5% bulk discount on fulfilled items (800 units, $145.00 subtotal): $7.25 bulk discount plus $0.75 whole-dollar rounding adjustment, saving $8.00 total.
+Total charged: $137.00
+Expected delivery date: 2025-04-12"
+11,2025-04-08,45367.00000000001,4413.9,"Order Status: Fulfilled
+Confirmed items:
+- 500 x Glossy paper ($0.20/unit): $94.81
+- 300 x Matte paper ($0.18/unit): $51.19
+Pricing note: Applied 5% bulk discount on fulfilled items (800 units, $154.00 subtotal): $7.70 bulk discount plus $0.30 whole-dollar rounding adjustment, saving $8.00 total.
+Total charged: $146.00
+Expected delivery date: 2025-04-12"
+14,2025-04-09,45363.0,4413.9,"Order Status: Partially Fulfilled
+Confirmed items:
+- 500 x Cardstock ($0.15/unit): $71.00
+Pricing note: Applied 5% bulk discount on fulfilled items (500 units, $75.00 subtotal): $3.75 bulk discount plus $0.25 whole-dollar rounding adjustment, saving $4.00 total.
+Total charged: $71.00
+Expected delivery date: 2025-04-15
+Unfulfilled items / clarifications needed:
+- 5000 x A4 paper (deadline missed): Cannot be supplied by the requested delivery deadline.
+- 2000 x Poster paper (deadline missed): Cannot be supplied by the requested delivery deadline."
+15,2025-04-12,45363.0,4413.9,"Order Status: Unable to Fulfill
+No items were committed and no charge was made.
+Unfulfilled items / clarifications needed:
+- 10000 x A4 paper (deadline missed): Cannot be supplied by the requested delivery deadline.
+- 5000 x Colored paper (deadline missed): Cannot be supplied by the requested delivery deadline.
+- 500 x 500 reams of cardboard for signage (unavailable): Not carried in our catalog."
+16,2025-04-13,45363.0,4413.9,"Order Status: Partially Fulfilled
+Confirmed items:
+- 100 x Poster paper ($0.25/unit): $25.00
+Pricing note: Standard catalog pricing applied to fulfilled items (100 units, $25.00 subtotal).
+Total charged: $25.00
+Expected delivery date: 2025-04-15
+Unfulfilled items / clarifications needed:
+- 500 x A4 paper (deadline missed): Cannot be supplied by the requested delivery deadline.
+- 200 x Construction paper (deadline missed): Cannot be supplied by the requested delivery deadline."
+17,2025-04-14,45410.5,4363.9,"Order Status: Partially Fulfilled
+Confirmed items:
+- 500 x Paper plates ($0.10/unit): $47.50
+Pricing note: Applied 5% bulk discount on fulfilled items (500 units, $50.00 subtotal): $2.50 saved (total $47.50).
+Total charged: $47.50
+Expected delivery date: 2025-04-15
+Unfulfilled items / clarifications needed:
+- 1000 x A4 paper (deadline missed): Cannot be supplied by the requested delivery deadline.
+- 500 x Colored paper (deadline missed): Cannot be supplied by the requested delivery deadline.
+- 2000 x Paper napkins (deadline missed): Cannot be supplied by the requested delivery deadline.
+- 1000 x Paper cups (deadline missed): Cannot be supplied by the requested delivery deadline."
+18,2025-04-14,45424.8,4349.6,"Order Status: Partially Fulfilled
+Confirmed items:
+- 200 x Colored paper ($0.10/unit): $20.00
+Pricing note: Standard catalog pricing applied to fulfilled items (200 units, $20.00 subtotal).
+Total charged: $20.00
+Expected delivery date: 2025-04-15
+Unfulfilled items / clarifications needed:
+- 500 x Cardstock (deadline missed): Cannot be supplied by the requested delivery deadline.
+- 1000 x Standard copy paper (deadline missed): Cannot be supplied by the requested delivery deadline."
+19,2025-04-15,45412.8,4349.6,"Order Status: Partially Fulfilled
+Confirmed items:
+- 1000 x Cardstock ($0.15/unit): $138.00
+Pricing note: Applied 8% bulk discount on fulfilled items (1000 units, $150.00 subtotal): $12.00 saved (total $138.00).
+Total charged: $138.00
+Expected delivery date: 2025-04-20
+Unfulfilled items / clarifications needed:
+- 2000 x Glossy paper (deadline missed): Cannot be supplied by the requested delivery deadline.
+- 1500 x Matte paper (deadline missed): Cannot be supplied by the requested delivery deadline."
+20,2025-04-17,45287.8,4349.6,"Order Status: Partially Fulfilled
+Confirmed items:
+- 5000 x Flyers ($0.15/unit): $675.00
+- 2000 x Poster paper ($0.25/unit): $450.00
+Pricing note: Applied 10% bulk discount on fulfilled items (7000 units, $1250.00 subtotal): $125.00 saved (total $1125.00).
+Total charged: $1125.00
+Expected delivery date: 2025-04-24
+Unfulfilled items / clarifications needed:
+- 10000 x 10,000 tickets (unavailable): Not carried in our catalog."

@@ -120,6 +120,38 @@ class TestLazyImport(unittest.TestCase):
         )
         self.assertIn("OK", proc.stdout)
 
+    def test_build_model_defaults_to_vocareum_and_supports_gemini_override(self):
+        from sales_team.config import (
+            DEFAULT_GEMINI_MODEL_NAME,
+            DEFAULT_MODEL_NAME,
+            build_model,
+        )
+
+        with mock.patch("sales_team.config.dotenv.load_dotenv"):
+            with mock.patch.dict(
+                os.environ,
+                {"UDACITY_OPENAI_API_KEY": "dummy-voc-key"},
+                clear=True,
+            ):
+                m_default = build_model()
+                self.assertEqual(m_default.model_name, DEFAULT_MODEL_NAME)
+
+            with mock.patch.dict(
+                os.environ,
+                {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "dummy-gemini-key"},
+                clear=True,
+            ):
+                m_gemini = build_model()
+                self.assertEqual(m_gemini.model_name, DEFAULT_GEMINI_MODEL_NAME)
+
+            with mock.patch.dict(
+                os.environ,
+                {"LLM_PROVIDER": "gemini"},
+                clear=True,
+            ):
+                with self.assertRaises(RuntimeError):
+                    build_model()
+
 
 class TestCatalogResolver(unittest.TestCase):
     def setUp(self):
