@@ -41,9 +41,12 @@ class OrderContext:
     restock_receipts: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     checked_items: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     committed_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    declined_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     last_quote_calculation: Optional[Dict[str, Any]] = None
     historical_quotes_checked: bool = False
     financial_health_checked: bool = False
+    financial_health_ok: Optional[bool] = None
+    financial_health_snapshot: Optional[Dict[str, Any]] = None
 
 
 class ResolvedLineItem(BaseModel):

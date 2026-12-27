@@ -72,9 +72,9 @@ flowchart TB
         direction TB
         SAL["<div style='text-align:left; min-width:300px'><b>Role: Financial Health & Order Finalization</b><br/>• Runs internal solvency & inventory health checks<br/>• Re-verifies stock before committing approved sales<br/>• Never exposes internal financials to customers</div>"]
 
-        T_SAL1["<div style='text-align:left; min-width:290px'><b>Tool: review_financial_health</b><br/>Purpose: Internal cash & global inventory check<br/>Helpers: <b>get_cash_balance(as_of_date)</b>,<br/><b>generate_financial_report(as_of_date)</b><br/>I/O: (date) → {cash, inv_value, assets, health_ok}</div>"]
+        T_SAL1["<div style='text-align:left; min-width:290px'><b>Tool: review_financial_health</b><br/>Purpose: Internal cash & full-catalog health check<br/>Helpers: <b>get_cash_balance</b>, <b>generate_financial_report</b>,<br/><b>get_all_inventory(as_of_date)</b><br/>I/O: (date) → {health_ok, status} (totals internal)</div>"]
 
-        T_SAL2["<div style='text-align:left; min-width:290px'><b>Tool: finalize_sale_transaction</b><br/>Purpose: Re-verify stock & commit approved sale<br/>Helpers: <b>get_stock_level(item_name, as_of_date)</b>,<br/><b>create_transaction(item, 'sales', qty, price, date)</b><br/>I/O: (item, qty, price, date) → {committed, stock, reason}</div>"]
+        T_SAL2["<div style='text-align:left; min-width:290px'><b>Tool: finalize_sale_transaction</b><br/>Purpose: Re-verify stock/date & commit approved sale<br/>Helpers: <b>get_stock_level</b>, <b>get_supplier_delivery_date</b>,<br/><b>create_transaction(item, 'sales', qty, price, date)</b><br/>I/O: (item, qty, price, date) → {committed, stock, reason}</div>"]
 
         SAL <-->|"in: date / out: health status (internal)"| T_SAL1
         SAL <-->|"in: item, qty, price, date / out: receipt"| T_SAL2

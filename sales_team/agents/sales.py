@@ -12,10 +12,11 @@ from sales_team.agents.inventory import (
     _parse_date_or_retry,
     _resolve_effective_deadline,
     evaluate_post_restock_availability,
+    get_cumulative_sales_units,
     get_in_transit_stock_info,
 )
 from sales_team.catalog import find_canonical_name
-from sales_team.schemas import FulfillmentReceipt, OrderContext
+from sales_team.schemas import FulfillmentLineResult, FulfillmentReceipt, OrderContext
 
 # Serialize sale verification and DB commit operations across concurrent calls.
 _SALES_LOCK = threading.Lock()
@@ -23,6 +24,10 @@ _SALES_LOCK = threading.Lock()
 # Internal financial and diagnostic terms that must never appear in customer-facing text.
 FORBIDDEN_CUSTOMER_TERMS = (
     "cash balance",
+    "funds on hand",
+    "cash on hand",
+    "solvency",
+    "net worth",
     "inventory value",
     "total assets",
     "financial report",
@@ -40,26 +45,27 @@ timelines.
 
 Follow this exact workflow for every request:
 1. Call `review_financial_health` FIRST as an internal solvency and inventory check.
-   NEVER reveal any cash balance, inventory value, total assets, or raw financial report
-   details in customer-facing summaries.
-2. For each approved catalog line item to fulfill, call
-   `finalize_sale_transaction(item_name=..., quantity=..., price=<discounted_line_total>)`
-   using the exact canonical `paper_supplies` name, positive quantity, and exact
-   discounted total price allocated for that line.
+   You will receive only an operational status (`health_ok`). If `health_ok` is False,
+   do not commit sales and return a polite rejection.
+2. Attempt `finalize_sale_transaction(item_name=..., quantity=..., price=<discounted_line_total>)`
+   for EVERY approved catalog line item using the exact canonical `paper_supplies` name,
+   positive quantity, and exact discounted total price allocated for that line. Do NOT
+   omit any approved item.
 3. Build your `FulfillmentReceipt` strictly from tool results:
-   - Include each attempted item in `lines` with exact `item_name`, `quantity`,
+   - Include EVERY attempted item in `lines` with exact `item_name`, `quantity`,
      `total_price`, `committed` (True only if `finalize_sale_transaction` returned
-     `committed=True`), `remaining_stock`, and a clear customer-safe `reason`.
+     `committed=True`), exact `remaining_stock` returned by the tool, and a clear
+     customer-safe `reason`.
    - Never fabricate a committed sale or omit a sale that was committed.
    - Set `total_charged` to the exact sum of `total_price` for lines with `committed=True`.
-   - Set `expected_delivery_date` to the latest `confirmed_delivery_date` among committed
-     lines (or None if zero lines were committed).
+   - Set `expected_delivery_date` to the EXACT latest `confirmed_delivery_date` among
+     committed lines (or `None` when zero lines were committed).
    - Set `status`:
-     - `"fulfilled"` if all lines committed and nothing was declined,
+     - `"fulfilled"` if all approved lines committed and nothing was declined,
      - `"partially_fulfilled"` if some lines committed and some were declined,
-     - `"rejected"` if zero lines committed.
-4. Keep `customer_summary` and `declined_items_summary` transparent, polite, and
-   strictly customer-safe (no internal cash balance, inventory value, total assets,
+     - `"rejected"` if zero lines committed (and explain why clearly).
+4. Keep `customer_summary`, `declined_items_summary`, and every line `reason`
+   transparent, polite, and strictly customer-safe (no internal cash, funds, assets,
    margins, supplier costs, or database/error details).
 """.strip()
 
@@ -67,10 +73,13 @@ Follow this exact workflow for every request:
 def review_financial_health(ctx: RunContext[OrderContext]) -> Dict[str, Any]:
     """Run an internal cash and full-catalog inventory health check (never customer-facing).
 
-    Wraps starter helpers ``get_cash_balance(as_of_date)`` and
-    ``generate_financial_report(as_of_date)``, and supplements inventory valuation
-    across all 46 ``paper_supplies`` items (including the 28 initially unseeded SKUs
-    omitted by the starter ``inventory`` table).
+    Wraps starter helpers ``get_cash_balance(as_of_date)``,
+    ``generate_financial_report(as_of_date)``, and ``get_all_inventory(as_of_date)``
+    to value all 46 ``paper_supplies`` SKUs (including initially unseeded items).
+
+    Stores the detailed numeric snapshot on ``ctx.deps.financial_health_snapshot``
+    and returns only the minimal operational decision flag to the model to prevent
+    accidental disclosure of internal balances to customers.
     """
     backend = ctx.deps.backend
     as_of_date = _parse_date_or_retry(ctx.deps.request_date)
@@ -104,8 +113,10 @@ def review_financial_health(ctx: RunContext[OrderContext]) -> Dict[str, Any]:
         if p.get("item_name") is not None
     ]
 
+    health_ok = cash_balance >= 0.0
     ctx.deps.financial_health_checked = True
-    return {
+    ctx.deps.financial_health_ok = health_ok
+    ctx.deps.financial_health_snapshot = {
         "as_of_date": as_of_date,
         "cash_balance": cash_balance,
         "starter_inventory_value": round(
@@ -115,8 +126,46 @@ def review_financial_health(ctx: RunContext[OrderContext]) -> Dict[str, Any]:
         "full_inventory_value": full_inventory_value,
         "full_total_assets": full_total_assets,
         "top_selling_products": top_products,
-        "health_ok": cash_balance >= 0.0,
+        "health_ok": health_ok,
         "internal_only": True,
+    }
+
+    # Minimize sensitive data returned to the LLM context.
+    return {
+        "as_of_date": as_of_date,
+        "health_ok": health_ok,
+        "status": "ok" if health_ok else "hold_for_review",
+        "note": (
+            "Internal operational health check passed."
+            if health_ok
+            else "Order finalization is paused pending internal review."
+        ),
+    }
+
+
+def _record_decline(
+    ctx: RunContext[OrderContext],
+    item_name: str,
+    quantity: int,
+    reason: str,
+    remaining_stock: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Record a declined sale attempt in ``ctx.deps.declined_sales`` and return payload."""
+    if item_name not in ctx.deps.committed_sales:
+        ctx.deps.declined_sales[item_name] = {
+            "quantity": max(1, int(quantity)),
+            "total_price": 0.0,
+            "remaining_stock": remaining_stock,
+            "reason": reason,
+        }
+    return {
+        "committed": False,
+        "item_name": item_name,
+        "quantity": int(quantity),
+        "total_price": 0.0,
+        "remaining_stock": remaining_stock,
+        "confirmed_delivery_date": None,
+        "reason": reason,
     }
 
 
@@ -127,17 +176,28 @@ def finalize_sale_transaction(
     price: float,
     delivery_date: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Re-verify availability and deadline, then commit one ``sales`` transaction.
+    """Re-verify health, approval, availability, and deadline, then commit a sale.
 
     Wraps starter helpers ``get_stock_level(item_name, as_of_date)`` and
-    ``create_transaction(item_name, "sales", quantity, price, date)``.
-    Reuses ``evaluate_post_restock_availability()`` for items restocked in this
-    request so overlapping faster deliveries and mixed arrival dates stay consistent.
+    ``create_transaction(item_name, "sales", quantity, price, date)``, and reuses
+    ``evaluate_post_restock_availability()`` (adjusted for any intervening sales)
+    for items restocked during the current request.
     """
     backend = ctx.deps.backend
     catalog = backend.catalog_by_name
     as_of_date = _parse_date_or_retry(ctx.deps.request_date)
     effective_deadline = _resolve_effective_deadline(ctx, None)
+
+    if not ctx.deps.financial_health_checked:
+        return {
+            "committed": False,
+            "item_name": item_name,
+            "quantity": int(quantity),
+            "total_price": 0.0,
+            "remaining_stock": None,
+            "confirmed_delivery_date": None,
+            "reason": "Rejected sale: review_financial_health must be called before finalizing sales.",
+        }
 
     canonical_name = find_canonical_name(item_name, catalog)
     if canonical_name is None:
@@ -163,32 +223,32 @@ def finalize_sale_transaction(
             "reason": "Rejected sale: quantity must be positive.",
         }
 
+    if ctx.deps.financial_health_ok is not True:
+        return _record_decline(
+            ctx,
+            canonical_name,
+            qty,
+            "Unable to finalize this order at this time; held for internal review.",
+        )
+
     try:
         price_f = round(float(price), 2)
     except (TypeError, ValueError):
-        return {
-            "committed": False,
-            "item_name": canonical_name,
-            "quantity": qty,
-            "total_price": 0.0,
-            "remaining_stock": None,
-            "confirmed_delivery_date": None,
-            "reason": "Rejected sale: price must be a valid number.",
-        }
+        return _record_decline(
+            ctx, canonical_name, qty, "Rejected sale: price must be a valid number."
+        )
     if not math.isfinite(price_f) or price_f <= 0.0:
-        return {
-            "committed": False,
-            "item_name": canonical_name,
-            "quantity": qty,
-            "total_price": 0.0,
-            "remaining_stock": None,
-            "confirmed_delivery_date": None,
-            "reason": "Rejected sale: price must be a positive finite amount.",
-        }
+        return _record_decline(
+            ctx,
+            canonical_name,
+            qty,
+            "Rejected sale: price must be a positive finite amount.",
+        )
 
     req_delivery = _parse_date_or_retry(delivery_date) if delivery_date else None
 
     with _SALES_LOCK:
+        # Idempotency guard: never commit the same item twice in one request.
         if canonical_name in ctx.deps.committed_sales:
             existing = ctx.deps.committed_sales[canonical_name]
             return {
@@ -201,47 +261,54 @@ def finalize_sale_transaction(
                 "reason": "Skipped duplicate sale: item was already committed in this request.",
             }
 
-        # Enforce authoritative approved sale lines when supplied by Orchestrator/tests.
-        if ctx.deps.approved_sale_lines is not None:
-            approved = ctx.deps.approved_sale_lines.get(canonical_name)
-            if approved is None:
-                return {
-                    "committed": False,
-                    "item_name": canonical_name,
-                    "quantity": qty,
-                    "total_price": 0.0,
-                    "remaining_stock": None,
-                    "confirmed_delivery_date": None,
-                    "reason": (
-                        f"Rejected sale: '{canonical_name}' is not in approved sale lines."
-                    ),
-                }
-            exp_qty = int(approved["quantity"])
-            exp_price = round(float(approved["total_price"]), 2)
-            if qty != exp_qty or abs(price_f - exp_price) > 1e-6:
-                return {
-                    "committed": False,
-                    "item_name": canonical_name,
-                    "quantity": qty,
-                    "total_price": 0.0,
-                    "remaining_stock": None,
-                    "confirmed_delivery_date": None,
-                    "reason": (
-                        f"Rejected sale: quantity/price ({qty}, ${price_f:.2f}) does not "
-                        f"match approved quote ({exp_qty}, ${exp_price:.2f})."
-                    ),
-                }
+        # Require explicit approved_sale_lines derived from a validated QuoteProposal.
+        if not ctx.deps.approved_sale_lines:
+            return _record_decline(
+                ctx,
+                canonical_name,
+                qty,
+                "Rejected sale: approved_sale_lines from a validated quote are required before committing sales.",
+            )
+
+        approved = ctx.deps.approved_sale_lines.get(canonical_name)
+        if approved is None:
+            return _record_decline(
+                ctx,
+                canonical_name,
+                qty,
+                f"Rejected sale: '{canonical_name}' is not in approved sale lines.",
+            )
+        exp_qty = int(approved["quantity"])
+        exp_price = round(float(approved["total_price"]), 2)
+        if qty != exp_qty or abs(price_f - exp_price) > 1e-6:
+            return _record_decline(
+                ctx,
+                canonical_name,
+                qty,
+                (
+                    f"Rejected sale: quantity/price ({qty}, ${price_f:.2f}) does not "
+                    f"match approved quote ({exp_qty}, ${exp_price:.2f})."
+                ),
+            )
 
         stock_df = backend.get_stock_level(canonical_name, as_of_date)
         raw_stock = stock_df["current_stock"].iloc[0] if not stock_df.empty else 0
         ledger_stock = int(raw_stock) if not pd.isna(raw_stock) else 0
 
         if canonical_name in ctx.deps.restock_receipts:
+            receipt = ctx.deps.restock_receipts[canonical_name]
+            current_sales = get_cumulative_sales_units(
+                backend.db_engine, canonical_name, as_of_date
+            )
+            intervening = max(
+                0, current_sales - int(receipt.get("pre_restock_sales_total", 0))
+            )
             available_for_sale, earliest_date = evaluate_post_restock_availability(
-                ctx.deps.restock_receipts[canonical_name],
+                receipt,
                 as_of_date,
                 effective_deadline,
                 needed_qty=qty,
+                intervening_sales=intervening,
             )
         else:
             info = get_in_transit_stock_info(
@@ -255,49 +322,53 @@ def finalize_sale_transaction(
             earliest_date = info["earliest_fulfillment_date"]
 
         if ledger_stock < qty or available_for_sale < qty or earliest_date is None:
-            return {
-                "committed": False,
-                "item_name": canonical_name,
-                "quantity": qty,
-                "total_price": 0.0,
-                "remaining_stock": max(0, ledger_stock),
-                "confirmed_delivery_date": None,
-                "reason": (
+            return _record_decline(
+                ctx,
+                canonical_name,
+                qty,
+                (
                     f"Unable to fulfill {qty} units of '{canonical_name}': "
-                    f"insufficient available stock by the requested deadline."
+                    "insufficient available stock by the requested deadline."
                 ),
-            }
+                remaining_stock=max(0, ledger_stock),
+            )
 
         confirmed_delivery = (
             max(earliest_date, req_delivery) if req_delivery else earliest_date
         )
         if effective_deadline is not None and confirmed_delivery > effective_deadline:
-            return {
-                "committed": False,
-                "item_name": canonical_name,
-                "quantity": qty,
-                "total_price": 0.0,
-                "remaining_stock": max(0, ledger_stock),
-                "confirmed_delivery_date": confirmed_delivery,
-                "reason": (
+            return _record_decline(
+                ctx,
+                canonical_name,
+                qty,
+                (
                     f"Unable to fulfill '{canonical_name}' by {effective_deadline}: "
                     f"earliest delivery is {confirmed_delivery}."
                 ),
-            }
+                remaining_stock=max(0, ledger_stock),
+            )
 
-        backend.create_transaction(
-            canonical_name, "sales", qty, price_f, as_of_date
-        )
-        post_df = backend.get_stock_level(canonical_name, as_of_date)
-        raw_post = post_df["current_stock"].iloc[0] if not post_df.empty else 0
-        remaining_stock = int(raw_post) if not pd.isna(raw_post) else 0
-
+        # Commit sale, then immediately record in committed_sales BEFORE any further
+        # read that could transiently fail and invite a duplicate retry.
+        backend.create_transaction(canonical_name, "sales", qty, price_f, as_of_date)
+        ctx.deps.declined_sales.pop(canonical_name, None)
+        remaining_stock = max(0, ledger_stock - qty)
         ctx.deps.committed_sales[canonical_name] = {
             "quantity": qty,
             "total_price": price_f,
             "remaining_stock": remaining_stock,
             "confirmed_delivery_date": confirmed_delivery,
         }
+
+        try:
+            post_df = backend.get_stock_level(canonical_name, as_of_date)
+            raw_post = post_df["current_stock"].iloc[0] if not post_df.empty else remaining_stock
+            remaining_stock = max(0, int(raw_post)) if not pd.isna(raw_post) else remaining_stock
+            ctx.deps.committed_sales[canonical_name]["remaining_stock"] = remaining_stock
+        except Exception:
+            # Keep the already-recorded idempotent commit and computed stock fallback.
+            pass
+
         return {
             "committed": True,
             "item_name": canonical_name,
@@ -312,10 +383,135 @@ def finalize_sale_transaction(
         }
 
 
+def build_receipt_from_context(
+    ctx: OrderContext,
+    customer_summary: str = "",
+    declined_items_summary: str = "",
+) -> FulfillmentReceipt:
+    """Deterministically build a DB-consistent ``FulfillmentReceipt`` from context state.
+
+    Used to reconcile committed/declined outcomes even if an agent run exhausts
+    output-validation retries after one or more sales were already committed.
+    """
+    lines: List[FulfillmentLineResult] = []
+    for name, rec in ctx.committed_sales.items():
+        lines.append(
+            FulfillmentLineResult(
+                item_name=name,
+                quantity=int(rec["quantity"]),
+                total_price=round(float(rec["total_price"]), 2),
+                committed=True,
+                remaining_stock=rec.get("remaining_stock"),
+                reason=(
+                    f"Order finalized for {int(rec['quantity'])} units of {name}; "
+                    f"estimated delivery {rec['confirmed_delivery_date']}."
+                ),
+            )
+        )
+    for name, rec in ctx.declined_sales.items():
+        if name in ctx.committed_sales:
+            continue
+        lines.append(
+            FulfillmentLineResult(
+                item_name=name,
+                quantity=int(rec["quantity"]),
+                total_price=0.0,
+                committed=False,
+                remaining_stock=rec.get("remaining_stock"),
+                reason=str(rec.get("reason") or "Unable to fulfill item."),
+            )
+        )
+
+    total_charged = round(
+        sum(float(rec["total_price"]) for rec in ctx.committed_sales.values()), 2
+    )
+    if not ctx.committed_sales:
+        status = "rejected"
+        expected_delivery = None
+    elif ctx.declined_sales or declined_items_summary.strip():
+        status = "partially_fulfilled"
+        expected_delivery = max(
+            str(rec["confirmed_delivery_date"]) for rec in ctx.committed_sales.values()
+        )
+    else:
+        status = "fulfilled"
+        expected_delivery = max(
+            str(rec["confirmed_delivery_date"]) for rec in ctx.committed_sales.values()
+        )
+
+    if not customer_summary.strip():
+        if status == "rejected":
+            customer_summary = (
+                "We were unable to fulfill this order, so no items were committed and no charge was made."
+            )
+        elif status == "partially_fulfilled":
+            customer_summary = (
+                f"Your order was partially fulfilled for a total of ${total_charged:.2f}, "
+                f"with expected delivery on {expected_delivery}."
+            )
+        else:
+            customer_summary = (
+                f"Your order has been finalized for a total of ${total_charged:.2f}, "
+                f"with expected delivery on {expected_delivery}."
+            )
+
+    if not declined_items_summary.strip() and ctx.declined_sales:
+        declined_items_summary = "; ".join(
+            f"{name}: {rec.get('reason', 'Unable to fulfill.')}"
+            for name, rec in ctx.declined_sales.items()
+        )
+
+    return FulfillmentReceipt(
+        status=status,
+        lines=lines,
+        total_charged=total_charged,
+        expected_delivery_date=expected_delivery,
+        customer_summary=customer_summary,
+        declined_items_summary=declined_items_summary,
+    )
+
+
+def _check_customer_privacy(
+    ctx: RunContext[OrderContext],
+    output: FulfillmentReceipt,
+) -> None:
+    """Reject internal financial terms or internal snapshot balances in any customer text."""
+    text_blobs = [output.customer_summary, output.declined_items_summary] + [
+        line.reason for line in output.lines
+    ]
+    combined = " ".join(text_blobs)
+    lower = combined.lower()
+
+    for term in FORBIDDEN_CUSTOMER_TERMS:
+        if term in lower:
+            raise ModelRetry(
+                f"Customer-facing output must not contain internal term '{term}'. "
+                "Rewrite summaries and line reasons safely."
+            )
+
+    snap = ctx.deps.financial_health_snapshot
+    if snap:
+        allowed_amounts = {round(float(output.total_charged), 2)} | {
+            round(float(line.total_price), 2) for line in output.lines
+        }
+        for key in ("cash_balance", "full_inventory_value", "full_total_assets"):
+            val = snap.get(key)
+            if val is None:
+                continue
+            val_r = round(float(val), 2)
+            if val_r <= 0 or val_r in allowed_amounts:
+                continue
+            for token in (f"{val_r:,.2f}", f"{val_r:.2f}"):
+                if token in combined:
+                    raise ModelRetry(
+                        "Customer-facing output must not reveal internal financial figures."
+                    )
+
+
 def validate_fulfillment_output(
     ctx: RunContext[OrderContext], output: FulfillmentReceipt
 ) -> FulfillmentReceipt:
-    """Validate ``FulfillmentReceipt`` matches tool calls, math, dates, and privacy."""
+    """Validate ``FulfillmentReceipt`` matches tool outcomes, facts, dates, and privacy."""
     if not ctx.deps.financial_health_checked:
         raise ModelRetry(
             "You must call review_financial_health before returning a FulfillmentReceipt."
@@ -324,8 +520,8 @@ def validate_fulfillment_output(
     effective_deadline = _resolve_effective_deadline(ctx, None)
 
     seen_items = set()
-    committed_in_output: Dict[str, tuple[int, float]] = {}
-    has_declined_line = False
+    committed_in_output: Dict[str, tuple[int, float, Optional[int]]] = {}
+    declined_in_output: Dict[str, int] = {}
     for line in output.lines:
         if line.item_name in seen_items:
             raise ModelRetry(
@@ -336,21 +532,54 @@ def validate_fulfillment_output(
             committed_in_output[line.item_name] = (
                 int(line.quantity),
                 round(float(line.total_price), 2),
+                line.remaining_stock,
             )
         else:
-            has_declined_line = True
+            declined_in_output[line.item_name] = int(line.quantity)
 
     expected_committed = {
-        name: (int(rec["quantity"]), round(float(rec["total_price"]), 2))
+        name: (
+            int(rec["quantity"]),
+            round(float(rec["total_price"]), 2),
+            rec.get("remaining_stock"),
+        )
         for name, rec in ctx.deps.committed_sales.items()
     }
     if committed_in_output != expected_committed:
         raise ModelRetry(
             "Committed lines in FulfillmentReceipt must match actual committed sales "
-            f"from finalize_sale_transaction: {expected_committed}."
+            f"(item, quantity, total_price, remaining_stock): {expected_committed}."
         )
 
-    expected_total = round(sum(p for _, p in expected_committed.values()), 2)
+    # Ensure every approved line was attempted and accounted for.
+    if ctx.deps.approved_sale_lines is not None:
+        approved_keys = set(ctx.deps.approved_sale_lines.keys())
+        attempted_keys = set(ctx.deps.committed_sales.keys()) | set(
+            ctx.deps.declined_sales.keys()
+        )
+        missing_attempts = sorted(approved_keys - attempted_keys)
+        if missing_attempts:
+            raise ModelRetry(
+                f"Every approved line must be attempted via finalize_sale_transaction. "
+                f"Missing attempts for: {missing_attempts}."
+            )
+        reported_keys = set(committed_in_output.keys()) | set(declined_in_output.keys())
+        missing_in_output = sorted(approved_keys - reported_keys)
+        if missing_in_output:
+            raise ModelRetry(
+                f"FulfillmentReceipt must report outcomes for every approved item. "
+                f"Missing lines for: {missing_in_output}."
+            )
+
+    # Validate declined lines match recorded declines (when declined_sales were recorded).
+    if ctx.deps.declined_sales:
+        for name, qty in declined_in_output.items():
+            if name not in ctx.deps.declined_sales:
+                raise ModelRetry(
+                    f"Declined line '{name}' has no matching failed finalize_sale_transaction result."
+                )
+
+    expected_total = round(sum(p for _, p, _ in expected_committed.values()), 2)
     if (
         not math.isfinite(output.total_charged)
         or abs(output.total_charged - expected_total) > 1e-6
@@ -362,6 +591,17 @@ def validate_fulfillment_output(
     if not expected_committed:
         if output.status != "rejected":
             raise ModelRetry("status must be 'rejected' when zero sales were committed.")
+        if output.expected_delivery_date is not None:
+            raise ModelRetry(
+                "expected_delivery_date must be None when zero sales were committed."
+            )
+        has_reason = bool(output.declined_items_summary.strip()) or any(
+            bool(line.reason.strip()) for line in output.lines if not line.committed
+        )
+        if not has_reason:
+            raise ModelRetry(
+                "Rejected orders must include a clear customer-facing rejection reason."
+            )
     else:
         latest_delivery = max(
             str(rec["confirmed_delivery_date"])
@@ -372,16 +612,18 @@ def validate_fulfillment_output(
                 "expected_delivery_date is required when at least one sale is committed."
             )
         promised = _parse_date_or_retry(output.expected_delivery_date)
-        if promised < latest_delivery:
+        if promised != latest_delivery:
             raise ModelRetry(
-                f"expected_delivery_date ({promised}) cannot be earlier than "
-                f"confirmed delivery ({latest_delivery})."
+                f"expected_delivery_date must equal the latest confirmed delivery date "
+                f"({latest_delivery}), not {promised}."
             )
         if effective_deadline is not None and promised > effective_deadline:
             raise ModelRetry(
                 f"expected_delivery_date ({promised}) exceeds deadline ({effective_deadline})."
             )
-        has_decline = has_declined_line or bool(output.declined_items_summary.strip())
+        has_decline = bool(declined_in_output) or bool(
+            output.declined_items_summary.strip()
+        )
         if has_decline and output.status != "partially_fulfilled":
             raise ModelRetry(
                 "status must be 'partially_fulfilled' when some items were committed and others declined."
@@ -391,17 +633,7 @@ def validate_fulfillment_output(
                 "status must be 'fulfilled' when all items were committed with no declines."
             )
 
-    # Customer-safe output check: block internal financial or diagnostic leaks.
-    customer_text = (
-        f"{output.customer_summary} {output.declined_items_summary}"
-    ).lower()
-    for term in FORBIDDEN_CUSTOMER_TERMS:
-        if term in customer_text:
-            raise ModelRetry(
-                f"Customer-facing output must not contain internal term '{term}'. "
-                "Rewrite customer_summary and declined_items_summary safely."
-            )
-
+    _check_customer_privacy(ctx, output)
     return output
 
 

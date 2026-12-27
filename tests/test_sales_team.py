@@ -45,6 +45,7 @@ from sales_team.agents.quoting import (
     is_historical_scale_outlier,
 )
 from sales_team.agents.sales import (
+    build_receipt_from_context,
     finalize_sale_transaction,
     review_financial_health,
 )
@@ -1673,15 +1674,20 @@ class TestSalesFulfillment(unittest.TestCase):
         # Purchase 500 Poster paper (unseeded SKU) at $0.25 = $125.00
         self.backend.create_transaction("Poster paper", "stock_orders", 500, 125.0, "2025-04-01")
         ctx = DummyCtx(OrderContext(backend=self.backend, request_date="2025-04-05"))
-        health = review_financial_health(ctx)
+        tool_out = review_financial_health(ctx)
         self.assertTrue(ctx.deps.financial_health_checked)
-        self.assertTrue(health["internal_only"])
-        self.assertTrue(health["health_ok"])
-        self.assertAlmostEqual(health["unseeded_inventory_value"], 125.0, places=2)
-        self.assertAlmostEqual(health["full_total_assets"], 50000.0, places=2)
+        self.assertTrue(ctx.deps.financial_health_ok)
+        # LLM receives only minimal operational status (no raw cash/asset figures).
+        self.assertEqual(set(tool_out.keys()), {"as_of_date", "health_ok", "status", "note"})
+        self.assertTrue(tool_out["health_ok"])
+        snap = ctx.deps.financial_health_snapshot
+        self.assertIsNotNone(snap)
+        self.assertTrue(snap["internal_only"])
+        self.assertAlmostEqual(snap["unseeded_inventory_value"], 125.0, places=2)
+        self.assertAlmostEqual(snap["full_total_assets"], 50000.0, places=2)
         # Dummy $50k initial cash sale row excluded from top_selling_products
         self.assertTrue(
-            all(p.get("item_name") is not None for p in health["top_selling_products"])
+            all(p.get("item_name") is not None for p in snap["top_selling_products"])
         )
 
     def test_valid_sale_commits_updates_stock_and_cash(self):
@@ -1694,6 +1700,7 @@ class TestSalesFulfillment(unittest.TestCase):
                 approved_sale_lines={"Glossy paper": {"quantity": 200, "total_price": 40.0}},
             )
         )
+        review_financial_health(ctx)
         res = finalize_sale_transaction(ctx, "Glossy paper", 200, 40.0)
         self.assertTrue(res["committed"])
         self.assertEqual(res["remaining_stock"], 387)
@@ -1722,6 +1729,9 @@ class TestSalesFulfillment(unittest.TestCase):
                 approved_sale_lines={"Glossy paper": {"quantity": 100, "total_price": 20.0}},
             )
         )
+        # Sale before review_financial_health must fail
+        self.assertFalse(finalize_sale_transaction(ctx, "Glossy paper", 100, 20.0)["committed"])
+        review_financial_health(ctx)
         # Non-catalog item
         self.assertFalse(finalize_sale_transaction(ctx, "Balloons", 10, 5.0)["committed"])
         # Invalid quantity / price / NaN
@@ -1729,19 +1739,55 @@ class TestSalesFulfillment(unittest.TestCase):
         self.assertFalse(finalize_sale_transaction(ctx, "Glossy paper", 10, -5.0)["committed"])
         self.assertFalse(finalize_sale_transaction(ctx, "Glossy paper", 10, float("nan"))["committed"])
         # Insufficient stock (unseeded item)
-        ctx_free = DummyCtx(
-            OrderContext(backend=self.backend, request_date="2025-04-01", deadline_date="2025-04-15")
+        ctx_unseeded = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                approved_sale_lines={"Construction paper": {"quantity": 500, "total_price": 35.0}},
+            )
         )
-        self.assertFalse(finalize_sale_transaction(ctx_free, "Construction paper", 500, 35.0)["committed"])
+        review_financial_health(ctx_unseeded)
+        self.assertFalse(finalize_sale_transaction(ctx_unseeded, "Construction paper", 500, 35.0)["committed"])
         # Unapproved SKU and mismatched price
         self.assertFalse(finalize_sale_transaction(ctx, "Cardstock", 100, 15.0)["committed"])
         self.assertFalse(finalize_sale_transaction(ctx, "Glossy paper", 100, 99.0)["committed"])
+        # Missing approved_sale_lines (None and {})
+        for missing in (None, {}):
+            ctx_miss = DummyCtx(
+                OrderContext(
+                    backend=self.backend,
+                    request_date="2025-04-01",
+                    deadline_date="2025-04-15",
+                    approved_sale_lines=missing,
+                )
+            )
+            review_financial_health(ctx_miss)
+            self.assertFalse(finalize_sale_transaction(ctx_miss, "Glossy paper", 100, 0.01)["committed"])
 
         tx_after = int(
             pd.read_sql("SELECT COUNT(*) AS n FROM transactions", self.backend.db_engine)["n"].iloc[0]
         )
         self.assertEqual(tx_after, tx_before)
         self.assertAlmostEqual(self.backend.get_cash_balance("2025-04-01"), cash_before, places=2)
+
+    def test_unhealthy_financial_check_blocks_sales(self):
+        # Drain cash negative with a dummy stock_order
+        cash_now = self.backend.get_cash_balance("2025-04-01")
+        self.backend.create_transaction("Table covers", "stock_orders", 1, round(cash_now + 50.0, 2), "2025-04-01")
+        ctx = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                approved_sale_lines={"Glossy paper": {"quantity": 100, "total_price": 20.0}},
+            )
+        )
+        out = review_financial_health(ctx)
+        self.assertFalse(out["health_ok"])
+        sale_res = finalize_sale_transaction(ctx, "Glossy paper", 100, 20.0)
+        self.assertFalse(sale_res["committed"])
+        self.assertIn("Glossy paper", ctx.deps.declined_sales)
 
     def test_overlapping_faster_restock_sale_commits_on_apr_3(self):
         # Customer A buys & sells 500 Poster paper Apr 1 arriving Apr 5.
@@ -1755,9 +1801,11 @@ class TestSalesFulfillment(unittest.TestCase):
                 request_date="2025-04-02",
                 deadline_date="2025-04-03",
                 requested_quantities={"Poster paper": 50},
+                approved_sale_lines={"Poster paper": {"quantity": 50, "total_price": 12.5}},
             )
         )
         self.assertTrue(place_restock_order(ctx_b, "Poster paper", 50)["ordered"])
+        review_financial_health(ctx_b)
         sale_res = finalize_sale_transaction(ctx_b, "Poster paper", 50, 12.5)
         self.assertTrue(sale_res["committed"])
         self.assertEqual(sale_res["confirmed_delivery_date"], "2025-04-03")
@@ -1774,12 +1822,87 @@ class TestSalesFulfillment(unittest.TestCase):
                 request_date="2025-04-02",
                 deadline_date="2025-04-05",
                 requested_quantities={"A4 paper": 185},
+                approved_sale_lines={"A4 paper": {"quantity": 185, "total_price": 9.25}},
             )
         )
         self.assertTrue(place_restock_order(ctx_b, "A4 paper", 50)["ordered"])
+        review_financial_health(ctx_b)
         sale_res = finalize_sale_transaction(ctx_b, "A4 paper", 185, 9.25)
         self.assertTrue(sale_res["committed"])
         self.assertEqual(sale_res["confirmed_delivery_date"], "2025-04-05")
+
+    def test_intervening_sale_invalidates_stale_restock_receipt(self):
+        # Initial A4: 272. Customer A buys 50 arriving Apr 2 (322 by Apr 2).
+        ctx_a = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-02",
+                requested_quantities={"A4 paper": 322},
+                approved_sale_lines={"A4 paper": {"quantity": 322, "total_price": 16.10}},
+            )
+        )
+        self.assertTrue(place_restock_order(ctx_a, "A4 paper", 50)["ordered"])
+        # Another purchase arrives Apr 5 (+500), then Customer B immediately buys -200!
+        self.backend.create_transaction("A4 paper", "stock_orders", 500, 25.0, "2025-04-01")
+        self.backend.create_transaction("A4 paper", "sales", 200, 10.0, "2025-04-01")
+        # Now physically available by Apr 2 is only 122 (< 322) -> MUST reject!
+        review_financial_health(ctx_a)
+        res = finalize_sale_transaction(ctx_a, "A4 paper", 322, 16.10)
+        self.assertFalse(res["committed"])
+
+    def test_post_insert_read_failure_does_not_double_charge_and_reconciles(self):
+        orig_get_stock = self.backend.get_stock_level
+        orig_create_tx = self.backend.create_transaction
+        inserted = {"done": False, "failed_once": False}
+
+        def tracking_create(*args, **kwargs):
+            res = orig_create_tx(*args, **kwargs)
+            inserted["done"] = True
+            return res
+
+        def flaky_stock(item_name, as_of_date):
+            if inserted["done"] and not inserted["failed_once"]:
+                inserted["failed_once"] = True
+                raise RuntimeError("transient read error after insert")
+            return orig_get_stock(item_name, as_of_date)
+
+        flaky_backend = PaperCompanyBackend(
+            db_engine=self.backend.db_engine,
+            paper_supplies=self.backend.paper_supplies,
+            create_transaction=tracking_create,
+            get_all_inventory=self.backend.get_all_inventory,
+            get_stock_level=flaky_stock,
+            get_supplier_delivery_date=self.backend.get_supplier_delivery_date,
+            get_cash_balance=self.backend.get_cash_balance,
+            generate_financial_report=self.backend.generate_financial_report,
+            search_quote_history=self.backend.search_quote_history,
+        )
+        ctx = DummyCtx(
+            OrderContext(
+                backend=flaky_backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                approved_sale_lines={"A4 paper": {"quantity": 100, "total_price": 5.0}},
+            )
+        )
+        review_financial_health(ctx)
+        first = finalize_sale_transaction(ctx, "A4 paper", 100, 5.0)
+        self.assertTrue(first["committed"])
+        self.assertEqual(first["remaining_stock"], 172)
+        # Retry must be skipped as duplicate (zero second DB row!)
+        retry = finalize_sale_transaction(ctx, "A4 paper", 100, 5.0)
+        self.assertFalse(retry["committed"])
+        tx = pd.read_sql(
+            "SELECT * FROM transactions WHERE item_name='A4 paper' AND transaction_type='sales'",
+            self.backend.db_engine,
+        )
+        self.assertEqual(len(tx), 1)
+        # Deterministic receipt reconciliation
+        receipt = build_receipt_from_context(ctx.deps)
+        self.assertEqual(receipt.status, "fulfilled")
+        self.assertEqual(receipt.total_charged, 5.0)
+        self.assertEqual(receipt.expected_delivery_date, "2025-04-01")
 
     def test_parallel_duplicate_sale_commits_only_once(self):
         step = {"n": 0}
@@ -1796,6 +1919,11 @@ class TestSalesFulfillment(unittest.TestCase):
                             args={},
                             tool_call_id="rh1",
                         ),
+                    ]
+                )
+            if step["n"] == 2:
+                return ModelResponse(
+                    parts=[
                         ToolCallPart(
                             tool_name="finalize_sale_transaction",
                             args={"item_name": "Glossy paper", "quantity": 100, "price": 20.0},
@@ -1834,7 +1962,10 @@ class TestSalesFulfillment(unittest.TestCase):
             )
 
         ctx = OrderContext(
-            backend=self.backend, request_date="2025-04-01", deadline_date="2025-04-15"
+            backend=self.backend,
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            approved_sale_lines={"Glossy paper": {"quantity": 100, "total_price": 20.0}},
         )
         out: FulfillmentReceipt = create_sales_fulfillment_agent(
             FunctionModel(dup_sale_model)
@@ -1846,7 +1977,152 @@ class TestSalesFulfillment(unittest.TestCase):
         )
         self.assertEqual(len(tx), 1)
 
-    def test_sales_validator_blocks_skipped_health_fabricated_commit_and_leaks(self):
+    def test_partial_fulfillment_and_omitted_approved_line_rejected(self):
+        from pydantic_ai import UnexpectedModelBehavior
+
+        # Legitimate partial fulfillment: A4 commits, Construction paper (0 stock) declines.
+        def partial_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "review_financial_health" not in done:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name="review_financial_health", args={}, tool_call_id="rh")]
+                )
+            if "finalize_sale_transaction" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="finalize_sale_transaction",
+                            args={"item_name": "A4 paper", "quantity": 100, "price": 5.0},
+                            tool_call_id="s1",
+                        ),
+                        ToolCallPart(
+                            tool_name="finalize_sale_transaction",
+                            args={"item_name": "Construction paper", "quantity": 500, "price": 35.0},
+                            tool_call_id="s2",
+                        ),
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "status": "partially_fulfilled",
+                            "lines": [
+                                {
+                                    "item_name": "A4 paper",
+                                    "quantity": 100,
+                                    "total_price": 5.0,
+                                    "committed": True,
+                                    "remaining_stock": 172,
+                                    "reason": "Order finalized for 100 units.",
+                                },
+                                {
+                                    "item_name": "Construction paper",
+                                    "quantity": 500,
+                                    "total_price": 0.0,
+                                    "committed": False,
+                                    "remaining_stock": 0,
+                                    "reason": "Insufficient stock by deadline.",
+                                },
+                            ],
+                            "total_charged": 5.0,
+                            "expected_delivery_date": "2025-04-01",
+                            "customer_summary": "A4 paper is confirmed for $5.00; Construction paper could not be fulfilled.",
+                            "declined_items_summary": "Construction paper unavailable.",
+                        },
+                    )
+                ]
+            )
+
+        ctx_p = OrderContext(
+            backend=self.backend,
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            approved_sale_lines={
+                "A4 paper": {"quantity": 100, "total_price": 5.0},
+                "Construction paper": {"quantity": 500, "total_price": 35.0},
+            },
+        )
+        out = create_sales_fulfillment_agent(FunctionModel(partial_model)).run_sync(
+            "Fulfill mixed order", deps=ctx_p
+        ).output
+        self.assertEqual(out.status, "partially_fulfilled")
+        self.assertEqual(out.total_charged, 5.0)
+
+        # Silently omitting second approved item (Glossy paper) must be rejected.
+        def omit_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "review_financial_health" not in done:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name="review_financial_health", args={}, tool_call_id="rh")]
+                )
+            if "finalize_sale_transaction" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="finalize_sale_transaction",
+                            args={"item_name": "A4 paper", "quantity": 100, "price": 5.0},
+                            tool_call_id="s1",
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "status": "fulfilled",
+                            "lines": [
+                                {
+                                    "item_name": "A4 paper",
+                                    "quantity": 100,
+                                    "total_price": 5.0,
+                                    "committed": True,
+                                    "remaining_stock": 172,
+                                    "reason": "Done.",
+                                }
+                            ],
+                            "total_charged": 5.0,
+                            "expected_delivery_date": "2025-04-01",
+                            "customer_summary": "Your entire order is confirmed.",
+                            "declined_items_summary": "",
+                        },
+                    )
+                ]
+            )
+
+        b2, p2 = _make_isolated_backend()
+        try:
+            ctx_o = OrderContext(
+                backend=b2,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                approved_sale_lines={
+                    "A4 paper": {"quantity": 100, "total_price": 5.0},
+                    "Glossy paper": {"quantity": 100, "total_price": 20.0},
+                },
+            )
+            with self.assertRaises(UnexpectedModelBehavior):
+                create_sales_fulfillment_agent(FunctionModel(omit_model)).run_sync(
+                    "Fulfill two items", deps=ctx_o
+                )
+        finally:
+            b2.db_engine.dispose()
+            if os.path.exists(p2):
+                os.remove(p2)
+
+    def test_sales_validator_blocks_leaks_bad_dates_bad_stock_and_skipped_health(self):
         from pydantic_ai import UnexpectedModelBehavior
 
         # 1. Skipped review_financial_health
@@ -1867,70 +2143,105 @@ class TestSalesFulfillment(unittest.TestCase):
                 ]
             )
 
-        ctx1 = OrderContext(backend=self.backend, request_date="2025-04-01")
         with self.assertRaises(UnexpectedModelBehavior):
             create_sales_fulfillment_agent(FunctionModel(no_health)).run_sync(
-                "Reject", deps=ctx1
+                "Reject", deps=OrderContext(backend=self.backend, request_date="2025-04-01")
             )
 
-        # 2. Fabricated committed=True and 3. Leaked "cash balance" in summary
-        for summary_text, committed_flag, total_charged in (
-            ("Confirmed.", True, 20.0),
-            ("Our cash balance is fine, unable to fulfill.", False, 0.0),
-        ):
-            def _mk_bad(msg, flag, total):
-                def _fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-                    if not any(
-                        getattr(p, "part_kind", None) == "tool-return"
-                        for m in messages
-                        for p in m.parts
-                    ):
+        # 2. Leak in customer_summary, leak in line.reason, fabricated remaining_stock, wrong delivery date
+        bad_cases = [
+            # (summary, line_reason, remaining_stock, expected_delivery, commit_real)
+            ("Funds on hand: $45,059.70. Confirmed.", "Finalized.", 172, "2025-04-01", True),
+            ("Order confirmed.", "Cash balance $45,059.70", 172, "2025-04-01", True),
+            ("Order confirmed.", "Finalized.", 999, "2025-04-01", True),
+            ("Order confirmed.", "Finalized.", 172, "2025-04-12", True),
+            ("Unable to fulfill.", "No stock.", 0, "2025-04-05", False),
+        ]
+        for summary, reason, rem_stock, exp_date, commit_real in bad_cases:
+            b_tmp, p_tmp = _make_isolated_backend()
+            try:
+                approved = (
+                    {"A4 paper": {"quantity": 100, "total_price": 5.0}}
+                    if commit_real
+                    else {"Construction paper": {"quantity": 500, "total_price": 35.0}}
+                )
+
+                def _mk_case(s_msg, r_msg, stock_val, d_val, do_commit):
+                    def _fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                        done = [
+                            p.tool_name
+                            for m in messages
+                            for p in m.parts
+                            if getattr(p, "part_kind", None) == "tool-return"
+                        ]
+                        if "review_financial_health" not in done:
+                            return ModelResponse(
+                                parts=[ToolCallPart(tool_name="review_financial_health", args={}, tool_call_id="rh")]
+                            )
+                        if "finalize_sale_transaction" not in done:
+                            if do_commit:
+                                return ModelResponse(
+                                    parts=[
+                                        ToolCallPart(
+                                            tool_name="finalize_sale_transaction",
+                                            args={"item_name": "A4 paper", "quantity": 100, "price": 5.0},
+                                            tool_call_id="s1",
+                                        )
+                                    ]
+                                )
+                            return ModelResponse(
+                                parts=[
+                                    ToolCallPart(
+                                        tool_name="finalize_sale_transaction",
+                                        args={"item_name": "Construction paper", "quantity": 500, "price": 35.0},
+                                        tool_call_id="s1",
+                                    )
+                                ]
+                            )
+                        item_name = "A4 paper" if do_commit else "Construction paper"
+                        qty = 100 if do_commit else 500
+                        price = 5.0 if do_commit else 0.0
                         return ModelResponse(
                             parts=[
                                 ToolCallPart(
-                                    tool_name="review_financial_health",
-                                    args={},
-                                    tool_call_id="rh",
+                                    tool_name="final_result",
+                                    args={
+                                        "status": "fulfilled" if do_commit else "rejected",
+                                        "lines": [
+                                            {
+                                                "item_name": item_name,
+                                                "quantity": qty,
+                                                "total_price": price,
+                                                "committed": do_commit,
+                                                "remaining_stock": stock_val,
+                                                "reason": r_msg,
+                                            }
+                                        ],
+                                        "total_charged": price,
+                                        "expected_delivery_date": d_val,
+                                        "customer_summary": s_msg,
+                                        "declined_items_summary": "" if do_commit else "Out of stock.",
+                                    },
                                 )
                             ]
                         )
-                    lines = (
-                        [
-                            {
-                                "item_name": "Glossy paper",
-                                "quantity": 100,
-                                "total_price": 20.0,
-                                "committed": True,
-                                "remaining_stock": 487,
-                                "reason": "fake",
-                            }
-                        ]
-                        if flag
-                        else []
-                    )
-                    return ModelResponse(
-                        parts=[
-                            ToolCallPart(
-                                tool_name="final_result",
-                                args={
-                                    "status": "fulfilled" if flag else "rejected",
-                                    "lines": lines,
-                                    "total_charged": total,
-                                    "expected_delivery_date": "2025-04-01" if flag else None,
-                                    "customer_summary": msg,
-                                    "declined_items_summary": "",
-                                },
-                            )
-                        ]
-                    )
 
-                return _fn
+                    return _fn
 
-            ctx_b = OrderContext(backend=self.backend, request_date="2025-04-01")
-            with self.assertRaises(UnexpectedModelBehavior):
-                create_sales_fulfillment_agent(
-                    FunctionModel(_mk_bad(summary_text, committed_flag, total_charged))
-                ).run_sync("Test", deps=ctx_b)
+                ctx_c = OrderContext(
+                    backend=b_tmp,
+                    request_date="2025-04-01",
+                    deadline_date="2025-04-15",
+                    approved_sale_lines=approved,
+                )
+                with self.assertRaises(UnexpectedModelBehavior, msg=f"Should reject {(summary, reason, rem_stock, exp_date)}"):
+                    create_sales_fulfillment_agent(
+                        FunctionModel(_mk_case(summary, reason, rem_stock, exp_date, commit_real))
+                    ).run_sync("Test", deps=ctx_c)
+            finally:
+                b_tmp.db_engine.dispose()
+                if os.path.exists(p_tmp):
+                    os.remove(p_tmp)
 
 
 if __name__ == "__main__":

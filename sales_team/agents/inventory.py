@@ -182,21 +182,46 @@ def get_in_transit_stock_info(
     }
 
 
+def get_cumulative_sales_units(
+    db_engine: Any, item_name: str, as_of_date: str
+) -> int:
+    """Return total ``sales`` units recorded for ``item_name`` on or before ``as_of_date``."""
+    df = pd.read_sql(
+        """
+        SELECT COALESCE(SUM(units), 0) AS total_sold
+        FROM transactions
+        WHERE item_name = :item_name
+          AND transaction_type = 'sales'
+          AND transaction_date <= :as_of_date
+        """,
+        db_engine,
+        params={"item_name": item_name, "as_of_date": as_of_date},
+    )
+    if df.empty or pd.isna(df["total_sold"].iloc[0]):
+        return 0
+    return int(df["total_sold"].iloc[0])
+
+
 def evaluate_post_restock_availability(
     receipt: Dict[str, Any],
     as_of_date: str,
     deadline_date: Optional[str],
     needed_qty: int,
+    intervening_sales: int = 0,
 ) -> tuple[int, Optional[str]]:
     """Compute dated availability and earliest fulfillment date after a restock.
 
     Combines the pre-restock pending delivery schedule with the newly placed
-    purchase so that:
+    purchase and subtracts any ``intervening_sales`` committed after the receipt
+    was created so that:
     - mixed arrival dates never promise the full order before the last needed batch,
-    - faster overlapping restocks are not invalidated by earlier slower sales, and
+    - faster overlapping restocks are not invalidated by earlier slower sales,
+    - subsequent sales cannot leave a stale receipt overselling inventory, and
     - optional low-stock top-ups arriving after a deadline do not block in-stock orders.
     """
-    pre_current = int(receipt["pre_restock_current_stock"])
+    pre_current = int(receipt["pre_restock_current_stock"]) - max(
+        0, int(intervening_sales)
+    )
     pre_pending = list(receipt["pre_restock_pending_deliveries"])
     ordered_qty = int(receipt["quantity_ordered"])
     ordered_arrival = str(receipt["arrival_date"])
@@ -608,6 +633,9 @@ def place_restock_order(
         ctx.deps.restocked_items[item_name] = order_qty
         ctx.deps.restock_receipts[item_name] = {
             "pre_restock_current_stock": current,
+            "pre_restock_sales_total": get_cumulative_sales_units(
+                backend.db_engine, item_name, as_of_date
+            ),
             "pre_restock_pending_deliveries": list(transit["pending_deliveries"]),
             "pre_restock_available_by_deadline": available_by_deadline,
             "pre_restock_arrived_stock": transit["arrived_stock"],
