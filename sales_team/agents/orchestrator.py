@@ -167,6 +167,69 @@ def _check_orchestrator_privacy(ctx: RunContext[OrderContext], output: str) -> N
         )
 
 
+def _build_deterministic_pricing_note(
+    ctx: OrderContext, receipt: FulfillmentReceipt
+) -> str:
+    """Derive a pricing and discount summary strictly from committed lines.
+
+    Never renders unchecked worker prose (such as LLM ``discount_rationale``),
+    excludes declined items, and separates bulk tier vs. rounding adjustments.
+    """
+    committed = [line for line in receipt.lines if line.committed]
+    if not committed:
+        return ""
+    unit_price_map = (
+        {qi.item_name: float(qi.unit_price) for qi in ctx.quote_proposal.items}
+        if ctx.quote_proposal is not None
+        else {
+            name: float(meta["unit_price"])
+            for name, meta in ctx.backend.catalog_by_name.items()
+        }
+    )
+    committed_units = sum(int(line.quantity) for line in committed)
+    committed_subtotal = round(
+        sum(
+            float(unit_price_map.get(line.item_name, 0.0)) * int(line.quantity)
+            for line in committed
+        ),
+        2,
+    )
+    committed_total = round(sum(float(line.total_price) for line in committed), 2)
+    q_pct = (
+        float(ctx.quote_proposal.discount_pct)
+        if ctx.quote_proposal is not None
+        else 0.0
+    )
+
+    if q_pct > 0.0 and committed_subtotal > committed_total:
+        total_savings = round(committed_subtotal - committed_total, 2)
+        raw_tier = round(committed_subtotal * (q_pct / 100.0), 2)
+        tier_savings = min(raw_tier, total_savings)
+        rounding_savings = round(total_savings - tier_savings, 2)
+        if rounding_savings > 0.0:
+            return (
+                f"Applied {q_pct:.0f}% bulk discount on fulfilled items "
+                f"({committed_units} units, ${committed_subtotal:.2f} subtotal): "
+                f"${tier_savings:.2f} bulk discount plus ${rounding_savings:.2f} "
+                f"whole-dollar rounding adjustment, saving ${total_savings:.2f} total."
+            )
+        return (
+            f"Applied {q_pct:.0f}% bulk discount on fulfilled items "
+            f"({committed_units} units, ${committed_subtotal:.2f} subtotal): "
+            f"${tier_savings:.2f} saved (total ${committed_total:.2f})."
+        )
+    if committed_subtotal > committed_total:
+        total_savings = round(committed_subtotal - committed_total, 2)
+        return (
+            f"Fulfilled items subtotal ${committed_subtotal:.2f} with "
+            f"${total_savings:.2f} discount applied (total ${committed_total:.2f})."
+        )
+    return (
+        f"Standard catalog pricing applied to fulfilled items "
+        f"({committed_units} units, ${committed_subtotal:.2f} subtotal)."
+    )
+
+
 def _safe_inventory_decline_reason(status: str, canonical_item_name: Optional[str]) -> str:
     """Return a deterministic, customer-safe reason for an inventory-stage blocker."""
     if status == "ambiguous_unit":
@@ -324,21 +387,35 @@ def build_customer_response_from_context(ctx: OrderContext) -> str:
             )
             seen_unfulfilled_text.add(req_txt.lower())
 
-    # Add sales-stage declined / unattempted lines with safe sanitized reasons.
+    # Add sales-stage declined / unattempted lines using tool-recorded reasons (never model prose).
     if receipt is not None:
         for line in receipt.lines:
             if not line.committed and line.item_name not in committed_names:
-                raw_reason = (line.reason or "").strip()
-                safe_reason = (
-                    raw_reason
-                    if raw_reason and _is_text_customer_safe(raw_reason, ctx)
-                    else "Unable to finalize this item at this time."
-                )
+                rec = ctx.declined_sales.get(line.item_name)
+                if rec is not None:
+                    recorded_reason = str(rec.get("reason") or "").strip()
+                    safe_reason = (
+                        recorded_reason
+                        if recorded_reason and _is_text_customer_safe(recorded_reason, ctx)
+                        else "Unable to finalize this item at this time."
+                    )
+                elif line.item_name in ctx.uncertain_sales:
+                    safe_reason = (
+                        "Item could not be confirmed before processing ended; "
+                        "no additional charge was requested."
+                    )
+                else:
+                    safe_reason = (
+                        "Item was not finalized before processing ended; no charge was made."
+                    )
                 unfulfilled_lines.append(
                     f"- {line.quantity} x {line.item_name}: {safe_reason}"
                 )
 
     has_committed = receipt is not None and bool(committed_names)
+    workflow_incomplete = ctx.inventory_assessment is None or (
+        bool(ctx.approved_quote_quantities) and receipt is None
+    )
     lines: List[str] = []
 
     if has_committed and receipt is not None:
@@ -365,18 +442,8 @@ def build_customer_response_from_context(ctx: OrderContext) -> str:
                     lines.append(
                         f"- {line.quantity} x {line.item_name}: ${line.total_price:.2f}"
                     )
-        if ctx.quote_proposal is not None:
-            q = ctx.quote_proposal
-            raw_rationale = (q.discount_rationale or "").strip()
-            if raw_rationale and _is_text_customer_safe(raw_rationale, ctx):
-                pricing_note = raw_rationale
-            elif q.discount_pct > 0:
-                pricing_note = (
-                    f"Subtotal ${q.subtotal:.2f}; {q.discount_pct:.0f}% bulk discount "
-                    f"(-${q.discount_amount:.2f}) applied for total ${q.final_total:.2f}."
-                )
-            else:
-                pricing_note = f"Standard catalog pricing applied (subtotal ${q.subtotal:.2f})."
+        pricing_note = _build_deterministic_pricing_note(ctx, receipt)
+        if pricing_note:
             lines.append(f"Pricing note: {pricing_note}")
         lines.append(f"Total charged: ${receipt.total_charged:.2f}")
         if receipt.expected_delivery_date:
@@ -386,7 +453,7 @@ def build_customer_response_from_context(ctx: OrderContext) -> str:
                 "Note: A temporary service interruption occurred while processing "
                 "this request; the confirmed items above reflect recorded transactions."
             )
-    elif ctx.service_error:
+    elif ctx.service_error or workflow_incomplete:
         lines.append("Order Status: Service Unavailable")
         lines.append(
             "We experienced a temporary service interruption before completing your "
@@ -713,7 +780,18 @@ def handle_customer_request(
     )
     try:
         orchestrator_agent.run_sync(prompt, deps=ctx)
-    except (UnexpectedModelBehavior, UnresolvedSaleError):
+    except UnresolvedSaleError:
+        ctx.pending_verification = True
+        return build_customer_response_from_context(ctx)
+    except UnexpectedModelBehavior:
+        if ctx.inventory_assessment is None or (
+            bool(ctx.approved_quote_quantities)
+            and ctx.fulfillment_receipt is None
+            and not ctx.pending_verification
+            and not ctx.committed_sales
+            and not ctx.uncertain_sales
+        ):
+            ctx.service_error = True
         return build_customer_response_from_context(ctx)
     except Exception:
         ctx.service_error = True

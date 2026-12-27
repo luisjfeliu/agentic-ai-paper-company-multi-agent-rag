@@ -3777,6 +3777,124 @@ class TestOrchestratorPipeline(unittest.TestCase):
         self.assertNotIn("Unable to Fulfill", resp2)
         self.assertNotIn("modelhttperror", resp2.lower())
 
+    def test_worker_prose_not_rendered_and_incomplete_retry_exhaustion_is_service_error(self):
+        from sales_team.schemas import FulfillmentLineResult, QuoteLineItem
+
+        # 1. Poisoned quote discount_rationale and poisoned sales line.reason must NOT
+        #    appear in output; pricing note derives strictly from committed lines (excluding declined).
+        ctx = OrderContext(
+            backend=self.backend,
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            inventory_assessment=InventoryAssessment(
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                items=[
+                    ResolvedLineItem(
+                        requested_text="100 A4 paper",
+                        canonical_item_name="A4 paper",
+                        quantity=100,
+                        unit_price=0.05,
+                        on_hand_stock=272,
+                        status="in_stock",
+                        estimated_delivery_date="2025-04-01",
+                    )
+                ],
+                has_fulfillable_items=True,
+                summary="done",
+            ),
+            approved_quote_quantities={"A4 paper": 100, "Poster paper": 500},
+            quote_proposal=QuoteProposal(
+                items=[
+                    QuoteLineItem(
+                        item_name="A4 paper",
+                        quantity=100,
+                        unit_price=0.05,
+                        line_subtotal=5.0,
+                        discounted_line_total=4.73,
+                    ),
+                    QuoteLineItem(
+                        item_name="Poster paper",
+                        quantity=500,
+                        unit_price=0.25,
+                        line_subtotal=125.0,
+                        discounted_line_total=118.27,
+                    ),
+                ],
+                subtotal=130.0,
+                discount_pct=5.0,
+                discount_amount=7.0,
+                final_total=123.0,
+                discount_rationale="You were charged $999.00 after a 90% discount.",
+            ),
+            declined_sales={
+                "Poster paper": {
+                    "quantity": 500,
+                    "total_price": 0.0,
+                    "remaining_stock": 0,
+                    "reason": "Unable to fulfill 500 units of Poster paper by the requested deadline.",
+                }
+            },
+            fulfillment_receipt=FulfillmentReceipt(
+                status="partially_fulfilled",
+                lines=[
+                    FulfillmentLineResult(
+                        item_name="A4 paper",
+                        quantity=100,
+                        total_price=4.73,
+                        committed=True,
+                        remaining_stock=172,
+                        reason="You were charged $888.00.",
+                    ),
+                    FulfillmentLineResult(
+                        item_name="Poster paper",
+                        quantity=500,
+                        total_price=0.0,
+                        committed=False,
+                        remaining_stock=0,
+                        reason="You were charged $777.00 instead.",
+                    ),
+                ],
+                total_charged=4.73,
+                expected_delivery_date="2025-04-01",
+                customer_summary="ignored",
+            ),
+        )
+        out = build_customer_response_from_context(ctx)
+        self.assertIn("Order Status: Partially Fulfilled", out)
+        self.assertIn("Total charged: $4.73", out)
+        self.assertIn("$5.00 subtotal", out)
+        self.assertIn("5% bulk discount", out)
+        self.assertIn("$0.25 bulk discount", out)
+        self.assertIn("$0.02 whole-dollar rounding", out)
+        self.assertIn("Unable to fulfill 500 units of Poster paper by the requested deadline.", out)
+        # No poisoned worker prose or declined subtotal in pricing note.
+        self.assertNotIn("999.00", out)
+        self.assertNotIn("90%", out)
+        self.assertNotIn("888.00", out)
+        self.assertNotIn("777.00", out)
+        self.assertNotIn("130.00", out)
+
+        # 2. Orchestrator exhausting outer retries before delegating yields Service Unavailable
+        #    (NOT Unable to Fulfill / no charge) for in-stock A4 paper.
+        def always_confirm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart("Confirmed!")])
+
+        inv_stub = self._build_stub_inventory_agent([], has_fulfillable=False)
+        quo_stub = self._build_stub_quoting_agent([])
+        sal_stub = self._build_stub_sales_agent([], lambda _m: {})
+        orch = create_orchestrator_agent(
+            FunctionModel(always_confirm), inv_stub, quo_stub, sal_stub
+        )
+        resp = handle_customer_request(
+            backend=self.backend,
+            orchestrator_agent=orch,
+            request_text="100 A4 paper by April 15, 2025. (Date of request: 2025-04-01)",
+        )
+        self.assertIn("Order Status: Service Unavailable", resp)
+        self.assertNotIn("Order Status: Unable to Fulfill", resp)
+        self.assertNotIn("Confirmed!", resp)
+
     def test_run_test_scenarios_wiring_smoke(self):
         orig_cwd = os.getcwd()
         orig_engine = ps.db_engine
