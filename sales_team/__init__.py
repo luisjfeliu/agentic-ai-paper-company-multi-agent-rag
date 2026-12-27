@@ -1,12 +1,17 @@
 """Modular multi-agent sales and inventory package for Beaver's Choice."""
 
 from sales_team.agents import (
+    build_customer_response_from_context,
     create_inventory_agent,
+    create_orchestrator_agent,
     create_quoting_agent,
     create_sales_fulfillment_agent,
+    handle_customer_request,
 )
 from sales_team.agents.sales import UnresolvedSaleError, build_receipt_from_context
 from sales_team.catalog import (
+    extract_deadline_date,
+    extract_request_date,
     find_canonical_name,
     get_min_stock_level,
     normalize_date_str,
@@ -22,6 +27,7 @@ from sales_team.schemas import (
     QuoteInputItem,
     QuoteLineItem,
     QuoteProposal,
+    RequestedOrderLine,
     ResolvedLineItem,
 )
 
@@ -36,15 +42,21 @@ __all__ = [
     "QuoteInputItem",
     "QuoteLineItem",
     "QuoteProposal",
+    "RequestedOrderLine",
     "ResolvedLineItem",
     "UnresolvedSaleError",
+    "build_customer_response_from_context",
     "build_model",
     "build_receipt_from_context",
     "create_inventory_agent",
+    "create_orchestrator_agent",
     "create_quoting_agent",
     "create_sales_fulfillment_agent",
+    "extract_deadline_date",
+    "extract_request_date",
     "find_canonical_name",
     "get_min_stock_level",
+    "handle_customer_request",
     "normalize_date_str",
     "resolve_catalog_item",
 ]

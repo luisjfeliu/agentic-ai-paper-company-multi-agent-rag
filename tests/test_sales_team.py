@@ -27,10 +27,16 @@ from sales_team import (
     PaperCompanyBackend,
     QuoteInputItem,
     QuoteProposal,
+    RequestedOrderLine,
     ResolvedLineItem,
+    build_customer_response_from_context,
     create_inventory_agent,
+    create_orchestrator_agent,
     create_quoting_agent,
     create_sales_fulfillment_agent,
+    extract_deadline_date,
+    extract_request_date,
+    handle_customer_request,
     resolve_catalog_item,
 )
 from sales_team.agents.inventory import (
@@ -2533,6 +2539,7 @@ class TestSalesFulfillment(unittest.TestCase):
         )
         self.assertEqual(len(tx), 2)
 
+
     def test_intervening_sales_zero_out_new_batch_when_prior_stock_was_zero(self):
         # Poster paper starts at 0. Customer A buys 50 arriving Apr 2.
         ctx_a = DummyCtx(
@@ -2704,6 +2711,845 @@ class TestSalesFulfillment(unittest.TestCase):
             create_sales_fulfillment_agent(
                 FunctionModel(bogus_extra_decline)
             ).run_sync("Test extra decline", deps=ctx_extra)
+
+
+
+class TestOrchestratorPipeline(unittest.TestCase):
+    def setUp(self):
+        self.backend, self.db_path = _make_isolated_backend()
+
+    def tearDown(self):
+        self.backend.db_engine.dispose()
+        if os.path.exists(self.db_path):
+            os.remove(self.db_path)
+
+    def _build_stub_inventory_agent(self, items_spec, has_fulfillable, restock_spec=None):
+        def inv_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "check_item_stock" not in done and any(
+                x["canonical_item_name"] is not None and x["status"] != "ambiguous_unit"
+                for x in items_spec
+            ):
+                calls = [
+                    ToolCallPart(
+                        tool_name="check_item_stock",
+                        args={
+                            "item_name": x["canonical_item_name"],
+                            "requested_quantity": x["quantity"],
+                        },
+                        tool_call_id=f"chk_{i}",
+                    )
+                    for i, x in enumerate(items_spec)
+                    if x["canonical_item_name"] is not None and x["status"] != "ambiguous_unit"
+                ]
+                return ModelResponse(parts=calls)
+            if restock_spec and "place_restock_order" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="place_restock_order",
+                            args=restock_spec,
+                            tool_call_id="rst_1",
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "request_date": "2025-04-01",
+                            "deadline_date": "2025-04-15",
+                            "items": items_spec,
+                            "has_fulfillable_items": has_fulfillable,
+                            "summary": "Inventory checked.",
+                        },
+                    )
+                ]
+            )
+
+        return create_inventory_agent(FunctionModel(inv_model))
+
+    def _build_stub_quoting_agent(self, line_items, called_flag=None):
+        def quo_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if called_flag is not None:
+                called_flag["quoting"] += 1
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "calculate_itemized_quote" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="find_historical_quotes",
+                            args={"search_terms": ["paper"]},
+                            tool_call_id="hq_1",
+                        ),
+                        ToolCallPart(
+                            tool_name="calculate_itemized_quote",
+                            args={"line_items": line_items},
+                            tool_call_id="cq_1",
+                        ),
+                    ]
+                )
+            calc_out = None
+            for m in messages:
+                for p in m.parts:
+                    if getattr(p, "part_kind", None) == "tool-return" and p.tool_name == "calculate_itemized_quote":
+                        calc_out = p.content
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "items": calc_out["items"],
+                            "subtotal": calc_out["subtotal"],
+                            "discount_pct": calc_out["discount_pct"],
+                            "discount_amount": calc_out["discount_amount"],
+                            "final_total": calc_out["final_total"],
+                            "discount_rationale": calc_out["discount_rationale"],
+                            "historical_reference_note": "Reviewed history.",
+                        },
+                    )
+                ]
+            )
+
+        return create_quoting_agent(FunctionModel(quo_model))
+
+    def _build_stub_sales_agent(self, sale_calls, final_args_fn, called_flag=None):
+        def sal_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if called_flag is not None:
+                called_flag["sales"] += 1
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "review_financial_health" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="review_financial_health",
+                            args={},
+                            tool_call_id="rh_1",
+                        )
+                    ]
+                )
+            if "finalize_sale_transaction" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="finalize_sale_transaction",
+                            args=call,
+                            tool_call_id=f"fs_{i}",
+                        )
+                        for i, call in enumerate(sale_calls)
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args=final_args_fn(messages),
+                    )
+                ]
+            )
+
+        return create_sales_fulfillment_agent(FunctionModel(sal_model))
+
+    def test_extract_request_and_deadline_dates_all_sample_rows(self):
+        df = pd.read_csv("quote_requests_sample.csv")
+        self.assertEqual(len(df), 20)
+        for idx, row in df.iterrows():
+            req_dt = pd.to_datetime(row["request_date"], format="%m/%d/%y").strftime("%Y-%m-%d")
+            wrapped = f"{row['request']} (Date of request: {req_dt})"
+            self.assertEqual(extract_request_date(wrapped), req_dt, f"Row {idx+1} request date mismatch")
+            dl = extract_deadline_date(wrapped)
+            self.assertIsNotNone(dl, f"Row {idx+1} missing deadline")
+            self.assertRegex(dl, r"^\d{4}-\d{2}-\d{2}$", f"Row {idx+1} bad format: {dl}")
+            self.assertGreaterEqual(dl, req_dt, f"Row {idx+1} deadline before request date")
+        # Spot check non-April-15 rows
+        self.assertEqual(extract_deadline_date(df.iloc[8]["request"]), "2025-04-10")
+        self.assertEqual(extract_deadline_date(df.iloc[12]["request"]), "2025-04-10")
+        self.assertEqual(extract_deadline_date(df.iloc[18]["request"]), "2025-04-20")
+        self.assertEqual(extract_deadline_date(df.iloc[19]["request"]), "2025-05-15")
+        # Request date alone must NOT be mistaken for a deadline.
+        self.assertIsNone(extract_deadline_date("Need 100 A4 paper (Date of request: 2025-04-01)"))
+
+    def test_end_to_end_happy_path_mutates_db_and_returns_safe_response(self):
+        cash_before = self.backend.get_cash_balance("2025-04-01")
+        inv_agent = self._build_stub_inventory_agent(
+            items_spec=[
+                {
+                    "requested_text": "100 sheets of A4 glossy paper",
+                    "canonical_item_name": "Glossy paper",
+                    "quantity": 100,
+                    "unit_price": 0.20,
+                    "on_hand_stock": 587,
+                    "restock_qty": 0,
+                    "restock_ordered": False,
+                    "estimated_delivery_date": "2025-04-01",
+                    "status": "in_stock",
+                    "note": "In stock.",
+                }
+            ],
+            has_fulfillable=True,
+        )
+        quo_agent = self._build_stub_quoting_agent(
+            [{"item_name": "Glossy paper", "quantity": 100}]
+        )
+        sal_agent = self._build_stub_sales_agent(
+            [{"item_name": "Glossy paper", "quantity": 100, "price": 20.0}],
+            lambda _msgs: {
+                "status": "fulfilled",
+                "lines": [
+                    {
+                        "item_name": "Glossy paper",
+                        "quantity": 100,
+                        "total_price": 20.0,
+                        "committed": True,
+                        "remaining_stock": 487,
+                        "reason": "Order finalized for 100 units; delivery 2025-04-01.",
+                    }
+                ],
+                "total_charged": 20.0,
+                "expected_delivery_date": "2025-04-01",
+                "customer_summary": "Confirmed for $20.00, delivering 2025-04-01.",
+                "declined_items_summary": "",
+            },
+        )
+
+        def orch_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "delegate_inventory_check" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_inventory_check",
+                            args={
+                                "requested_lines": [
+                                    {"requested_text": "100 sheets of A4 glossy paper", "quantity": 100}
+                                ],
+                                "deadline_date": "2025-04-15",
+                            },
+                            tool_call_id="di_1",
+                        )
+                    ]
+                )
+            if "delegate_quote_generation" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_quote_generation",
+                            args={"customer_context": "office ceremony"},
+                            tool_call_id="dq_1",
+                        )
+                    ]
+                )
+            if "delegate_sales_fulfillment" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_sales_fulfillment",
+                            args={},
+                            tool_call_id="ds_1",
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        "Order fulfilled! 100 sheets of Glossy paper for a total charged of "
+                        "$20.00. Standard pricing applied. Expected delivery: April 1, 2025."
+                    )
+                ]
+            )
+
+        orch = create_orchestrator_agent(
+            FunctionModel(orch_model), inv_agent, quo_agent, sal_agent
+        )
+        resp = handle_customer_request(
+            backend=self.backend,
+            orchestrator_agent=orch,
+            request_text="Please send 100 sheets of A4 glossy paper by April 15, 2025. (Date of request: 2025-04-01)",
+            customer_context="office manager organizing ceremony",
+        )
+        self.assertIn("20.00", resp)
+        self.assertAlmostEqual(
+            self.backend.get_cash_balance("2025-04-01") - cash_before, 20.0, places=2
+        )
+        stock_df = self.backend.get_stock_level("Glossy paper", "2025-04-01")
+        self.assertEqual(int(stock_df["current_stock"].iloc[0]), 487)
+
+    def test_ambiguous_unit_and_non_catalog_separated_and_restock_blocked(self):
+        # Mix: 100 Glossy paper (fulfillable), 500 reams of printer paper (ambiguous_unit),
+        # and 200 balloons (non-catalog).
+        inv_agent = self._build_stub_inventory_agent(
+            items_spec=[
+                {
+                    "requested_text": "100 sheets of glossy paper",
+                    "canonical_item_name": "Glossy paper",
+                    "quantity": 100,
+                    "unit_price": 0.20,
+                    "on_hand_stock": 587,
+                    "restock_qty": 0,
+                    "restock_ordered": False,
+                    "estimated_delivery_date": "2025-04-01",
+                    "status": "in_stock",
+                    "note": "In stock.",
+                },
+                {
+                    "requested_text": "500 reams of printer paper",
+                    "canonical_item_name": "Standard copy paper",
+                    "quantity": 500,
+                    "unit_price": 0.04,
+                    "on_hand_stock": 0,
+                    "restock_qty": 0,
+                    "restock_ordered": False,
+                    "estimated_delivery_date": None,
+                    "status": "ambiguous_unit",
+                    "note": "Please confirm whether 500 reams means 250,000 sheets or 500 units.",
+                },
+                {
+                    "requested_text": "200 balloons",
+                    "canonical_item_name": None,
+                    "quantity": 200,
+                    "unit_price": None,
+                    "on_hand_stock": 0,
+                    "restock_qty": 0,
+                    "restock_ordered": False,
+                    "estimated_delivery_date": None,
+                    "status": "unavailable",
+                    "note": "Balloons are not carried in our catalog.",
+                },
+            ],
+            has_fulfillable=True,
+        )
+        quo_agent = self._build_stub_quoting_agent(
+            [{"item_name": "Glossy paper", "quantity": 100}]
+        )
+        sal_agent = self._build_stub_sales_agent(
+            [{"item_name": "Glossy paper", "quantity": 100, "price": 20.0}],
+            lambda _msgs: {
+                "status": "fulfilled",
+                "lines": [
+                    {
+                        "item_name": "Glossy paper",
+                        "quantity": 100,
+                        "total_price": 20.0,
+                        "committed": True,
+                        "remaining_stock": 487,
+                        "reason": "Finalized.",
+                    }
+                ],
+                "total_charged": 20.0,
+                "expected_delivery_date": "2025-04-01",
+                "customer_summary": "Glossy paper finalized.",
+                "declined_items_summary": "",
+            },
+        )
+
+        # Direct restock guard: ambiguous_unit_items cannot be restocked.
+        amb_ctx = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                requested_quantities={"Glossy paper": 100},
+                ambiguous_unit_items={"Standard copy paper": 500},
+            )
+        )
+        blocked = place_restock_order(amb_ctx, "Standard copy paper", 500)
+        self.assertFalse(blocked["ordered"])
+        self.assertIn("ambiguous", blocked["reason"].lower())
+
+        def orch_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "delegate_inventory_check" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_inventory_check",
+                            args={
+                                "requested_lines": [
+                                    {"requested_text": "100 sheets of glossy paper", "quantity": 100},
+                                    {"requested_text": "500 reams of printer paper", "quantity": 500},
+                                    {"requested_text": "200 balloons", "quantity": 200},
+                                ],
+                                "deadline_date": "2025-04-15",
+                            },
+                            tool_call_id="di_1",
+                        )
+                    ]
+                )
+            if "delegate_quote_generation" not in done:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name="delegate_quote_generation", args={}, tool_call_id="dq_1")]
+                )
+            if "delegate_sales_fulfillment" not in done:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name="delegate_sales_fulfillment", args={}, tool_call_id="ds_1")]
+                )
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        "Partially fulfilled: 100 Glossy paper confirmed for $20.00 (expected delivery 2025-04-01). "
+                        "500 reams of printer paper requires unit clarification; 200 balloons are not carried."
+                    )
+                ]
+            )
+
+        orch = create_orchestrator_agent(
+            FunctionModel(orch_model), inv_agent, quo_agent, sal_agent
+        )
+        resp = handle_customer_request(
+            backend=self.backend,
+            orchestrator_agent=orch,
+            request_text=(
+                "100 sheets of glossy paper, 500 reams of printer paper, and 200 balloons "
+                "by April 15, 2025. (Date of request: 2025-04-01)"
+            ),
+        )
+        self.assertIn("20.00", resp)
+        self.assertIn("clarification", resp.lower())
+        tx = pd.read_sql(
+            "SELECT item_name, transaction_type FROM transactions WHERE transaction_date='2025-04-01'",
+            self.backend.db_engine,
+        )
+        self.assertEqual(list(tx["item_name"]), ["Glossy paper"])
+
+    def test_full_rejection_skips_quoting_and_sales_and_writes_zero_rows(self):
+        counts = {"quoting": 0, "sales": 0}
+        tx_before = int(
+            pd.read_sql("SELECT COUNT(*) AS n FROM transactions", self.backend.db_engine)["n"].iloc[0]
+        )
+        inv_agent = self._build_stub_inventory_agent(
+            items_spec=[
+                {
+                    "requested_text": "200 balloons",
+                    "canonical_item_name": None,
+                    "quantity": 200,
+                    "unit_price": None,
+                    "on_hand_stock": 0,
+                    "restock_qty": 0,
+                    "restock_ordered": False,
+                    "estimated_delivery_date": None,
+                    "status": "unavailable",
+                    "note": "Balloons are not in our catalog.",
+                }
+            ],
+            has_fulfillable=False,
+        )
+        quo_agent = self._build_stub_quoting_agent([], called_flag=counts)
+        sal_agent = self._build_stub_sales_agent([], lambda _m: {}, called_flag=counts)
+
+        def orch_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "delegate_inventory_check" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_inventory_check",
+                            args={
+                                "requested_lines": [
+                                    {"requested_text": "200 balloons", "quantity": 200}
+                                ],
+                                "deadline_date": "2025-04-15",
+                            },
+                            tool_call_id="di_1",
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        "Unable to fulfill your request: balloons are not carried in our catalog. "
+                        "No items were committed and no charge was made."
+                    )
+                ]
+            )
+
+        orch = create_orchestrator_agent(
+            FunctionModel(orch_model), inv_agent, quo_agent, sal_agent
+        )
+        resp = handle_customer_request(
+            backend=self.backend,
+            orchestrator_agent=orch,
+            request_text="200 balloons by April 15, 2025. (Date of request: 2025-04-01)",
+        )
+        self.assertIn("not carried", resp.lower())
+        self.assertEqual(counts["quoting"], 0)
+        self.assertEqual(counts["sales"], 0)
+        tx_after = int(
+            pd.read_sql("SELECT COUNT(*) AS n FROM transactions", self.backend.db_engine)["n"].iloc[0]
+        )
+        self.assertEqual(tx_after, tx_before)
+
+    def test_unresolved_sale_error_surfaces_pending_verification_and_blocks_definitive_claims(self):
+        from unittest.mock import patch
+        from sales_team.agents import sales as sales_mod
+
+        orig_create = self.backend.create_transaction
+        orig_count = sales_mod._count_matching_sales
+        state = {"fail_tx": True, "fail_count": False}
+
+        def failing_tx(item_name, tx_type, qty, price, date):
+            rid = orig_create(item_name, tx_type, qty, price, date)
+            if tx_type == "sales" and state["fail_tx"]:
+                state["fail_tx"] = False
+                state["fail_count"] = True
+                raise RuntimeError("post-insert rowid failure")
+            return rid
+
+        def failing_count(*args, **kwargs):
+            if state["fail_count"]:
+                raise RuntimeError("count read still down")
+            return orig_count(*args, **kwargs)
+
+        flaky_backend = PaperCompanyBackend(
+            db_engine=self.backend.db_engine,
+            paper_supplies=self.backend.paper_supplies,
+            create_transaction=failing_tx,
+            get_all_inventory=self.backend.get_all_inventory,
+            get_stock_level=self.backend.get_stock_level,
+            get_supplier_delivery_date=self.backend.get_supplier_delivery_date,
+            get_cash_balance=self.backend.get_cash_balance,
+            generate_financial_report=self.backend.generate_financial_report,
+            search_quote_history=self.backend.search_quote_history,
+        )
+        inv_agent = self._build_stub_inventory_agent(
+            items_spec=[
+                {
+                    "requested_text": "100 A4 paper",
+                    "canonical_item_name": "A4 paper",
+                    "quantity": 100,
+                    "unit_price": 0.05,
+                    "on_hand_stock": 272,
+                    "restock_qty": 0,
+                    "restock_ordered": False,
+                    "estimated_delivery_date": "2025-04-01",
+                    "status": "in_stock",
+                    "note": "In stock.",
+                }
+            ],
+            has_fulfillable=True,
+        )
+        quo_agent = self._build_stub_quoting_agent(
+            [{"item_name": "A4 paper", "quantity": 100}]
+        )
+        sal_agent = self._build_stub_sales_agent(
+            [{"item_name": "A4 paper", "quantity": 100, "price": 5.0}],
+            lambda _msgs: {},
+        )
+
+        def orch_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "delegate_inventory_check" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_inventory_check",
+                            args={
+                                "requested_lines": [{"requested_text": "100 A4 paper", "quantity": 100}],
+                                "deadline_date": "2025-04-15",
+                            },
+                            tool_call_id="di_1",
+                        )
+                    ]
+                )
+            if "delegate_quote_generation" not in done:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name="delegate_quote_generation", args={}, tool_call_id="dq_1")]
+                )
+            if "delegate_sales_fulfillment" not in done:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name="delegate_sales_fulfillment", args={}, tool_call_id="ds_1")]
+                )
+            # First try a forbidden definitive rejection, then give proper pending message.
+            retries = sum(
+                1
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "retry-prompt"
+            )
+            if retries == 0:
+                return ModelResponse(parts=[TextPart("No charge was made; order has been rejected.")])
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        "Your order finalization is currently pending verification. "
+                        "We will update you once verification completes."
+                    )
+                ]
+            )
+
+        orch = create_orchestrator_agent(
+            FunctionModel(orch_model), inv_agent, quo_agent, sal_agent
+        )
+        with patch.object(sales_mod, "_count_matching_sales", side_effect=failing_count):
+            resp = handle_customer_request(
+                backend=flaky_backend,
+                orchestrator_agent=orch,
+                request_text="100 A4 paper by April 15, 2025. (Date of request: 2025-04-01)",
+            )
+        self.assertIn("pending verification", resp.lower())
+        self.assertNotIn("no charge was made", resp.lower())
+        self.assertNotIn("order is confirmed", resp.lower())
+
+    def test_orchestrator_validator_blocks_leaks_skipped_steps_and_recovers(self):
+        from pydantic_ai import UnexpectedModelBehavior
+
+        inv_agent = self._build_stub_inventory_agent(
+            items_spec=[
+                {
+                    "requested_text": "100 Glossy paper",
+                    "canonical_item_name": "Glossy paper",
+                    "quantity": 100,
+                    "unit_price": 0.20,
+                    "on_hand_stock": 587,
+                    "restock_qty": 0,
+                    "restock_ordered": False,
+                    "estimated_delivery_date": "2025-04-01",
+                    "status": "in_stock",
+                    "note": "In stock.",
+                }
+            ],
+            has_fulfillable=True,
+        )
+        quo_agent = self._build_stub_quoting_agent(
+            [{"item_name": "Glossy paper", "quantity": 100}]
+        )
+        sal_agent = self._build_stub_sales_agent(
+            [{"item_name": "Glossy paper", "quantity": 100, "price": 20.0}],
+            lambda _msgs: {
+                "status": "fulfilled",
+                "lines": [
+                    {
+                        "item_name": "Glossy paper",
+                        "quantity": 100,
+                        "total_price": 20.0,
+                        "committed": True,
+                        "remaining_stock": 487,
+                        "reason": "Finalized.",
+                    }
+                ],
+                "total_charged": 20.0,
+                "expected_delivery_date": "2025-04-01",
+                "customer_summary": "Confirmed.",
+                "declined_items_summary": "",
+            },
+        )
+
+        # 1. Skipped delegation rejected.
+        def skip_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart("Order is confirmed for $20.00!")])
+
+        with self.assertRaises(UnexpectedModelBehavior):
+            create_orchestrator_agent(
+                FunctionModel(skip_model), inv_agent, quo_agent, sal_agent
+            ).run_sync(
+                "100 Glossy paper",
+                deps=OrderContext(backend=self.backend, request_date="2025-04-01"),
+            )
+
+        # 2. Financial leak exhausts retries -> handle_customer_request falls back safely
+        #    to build_customer_response_from_context matching the committed DB sale.
+        def leaky_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "delegate_inventory_check" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_inventory_check",
+                            args={
+                                "requested_lines": [{"requested_text": "100 Glossy paper", "quantity": 100}],
+                                "deadline_date": "2025-04-15",
+                            },
+                            tool_call_id="di_1",
+                        )
+                    ]
+                )
+            if "delegate_quote_generation" not in done:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name="delegate_quote_generation", args={}, tool_call_id="dq_1")]
+                )
+            if "delegate_sales_fulfillment" not in done:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name="delegate_sales_fulfillment", args={}, tool_call_id="ds_1")]
+                )
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        "Confirmed for $20.00 on 2025-04-01. Internal funds on hand: $45,059.70."
+                    )
+                ]
+            )
+
+        orch = create_orchestrator_agent(
+            FunctionModel(leaky_model), inv_agent, quo_agent, sal_agent
+        )
+        safe = handle_customer_request(
+            backend=self.backend,
+            orchestrator_agent=orch,
+            request_text="100 Glossy paper by April 15, 2025. (Date of request: 2025-04-01)",
+        )
+        self.assertIn("20.00", safe)
+        self.assertIn("2025-04-01", safe)
+        self.assertNotIn("45,059.70", safe)
+        self.assertNotIn("funds on hand", safe.lower())
+
+    def test_run_test_scenarios_wiring_smoke(self):
+        orig_cwd = os.getcwd()
+        orig_engine = ps.db_engine
+        orig_backend = ps.backend
+        orig_orch_getter = ps.get_orchestrator_agent
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            # 3-row mini sample CSV in isolated temp dir so repo files stay untouched.
+            mini_csv = pd.DataFrame(
+                [
+                    {
+                        "job": "office manager",
+                        "need_size": "small",
+                        "event": "ceremony",
+                        "request": "200 balloons by April 15, 2025.",
+                        "request_date": "04/01/25",
+                    },
+                    {
+                        "job": "teacher",
+                        "need_size": "small",
+                        "event": "assembly",
+                        "request": "200 balloons by April 15, 2025.",
+                        "request_date": "04/02/25",
+                    },
+                    {
+                        "job": "clerk",
+                        "need_size": "small",
+                        "event": "meeting",
+                        "request": "200 balloons by April 15, 2025.",
+                        "request_date": "04/03/25",
+                    },
+                ]
+            )
+            mini_csv.to_csv(os.path.join(tmp_dir, "quote_requests_sample.csv"), index=False)
+            pd.read_csv("quotes.csv").to_csv(os.path.join(tmp_dir, "quotes.csv"), index=False)
+            pd.read_csv("quote_requests.csv").to_csv(os.path.join(tmp_dir, "quote_requests.csv"), index=False)
+
+            def reject_inv_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "request_date": "2025-04-01",
+                                "deadline_date": "2025-04-15",
+                                "items": [
+                                    {
+                                        "requested_text": "200 balloons",
+                                        "canonical_item_name": None,
+                                        "quantity": 200,
+                                        "unit_price": None,
+                                        "on_hand_stock": 0,
+                                        "restock_qty": 0,
+                                        "restock_ordered": False,
+                                        "estimated_delivery_date": None,
+                                        "status": "unavailable",
+                                        "note": "Balloons are not carried.",
+                                    }
+                                ],
+                                "has_fulfillable_items": False,
+                                "summary": "Not carried.",
+                            },
+                        )
+                    ]
+                )
+
+            def reject_orch_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                done = [
+                    p.tool_name
+                    for m in messages
+                    for p in m.parts
+                    if getattr(p, "part_kind", None) == "tool-return"
+                ]
+                if "delegate_inventory_check" not in done:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="delegate_inventory_check",
+                                args={
+                                    "requested_lines": [{"requested_text": "200 balloons", "quantity": 200}],
+                                    "deadline_date": "2025-04-15",
+                                },
+                                tool_call_id="di_1",
+                            )
+                        ]
+                    )
+                return ModelResponse(
+                    parts=[TextPart("Unable to fulfill: balloons are not carried. No charge was made.")]
+                )
+
+            fake_inv = create_inventory_agent(FunctionModel(reject_inv_model))
+            fake_quo = self._build_stub_quoting_agent([])
+            fake_sal = self._build_stub_sales_agent([], lambda _m: {})
+            fake_orch = create_orchestrator_agent(
+                FunctionModel(reject_orch_model), fake_inv, fake_quo, fake_sal
+            )
+
+            ps.db_engine = self.backend.db_engine
+            ps.backend = self.backend
+            ps.get_orchestrator_agent = lambda: fake_orch
+            os.chdir(tmp_dir)
+            with mock.patch("time.sleep", return_value=None):
+                results = ps.run_test_scenarios()
+
+            self.assertEqual(len(results), 3)
+            out_df = pd.read_csv(os.path.join(tmp_dir, "test_results.csv"))
+            self.assertEqual(
+                list(out_df.columns),
+                ["request_id", "request_date", "cash_balance", "inventory_value", "response"],
+            )
+            self.assertEqual(len(out_df), 3)
+        finally:
+            os.chdir(orig_cwd)
+            ps.db_engine = orig_engine
+            ps.backend = orig_backend
+            ps.get_orchestrator_agent = orig_orch_getter
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

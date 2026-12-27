@@ -160,6 +160,53 @@ def normalize_date_str(date_value: Union[str, datetime]) -> str:
     return datetime.fromisoformat(date_part).strftime("%Y-%m-%d")
 
 
+_REQUEST_DATE_PATTERN = re.compile(
+    r"\(\s*date\s+of\s+request\s*:\s*([^)]+?)\s*\)",
+    re.IGNORECASE,
+)
+
+_DEADLINE_DATE_PATTERN = re.compile(
+    r"\b(?:on\s+or\s+before|no\s+later\s+than|before|by|due)\s+"
+    r"((?:January|February|March|April|May|June|July|August|September|October|November|December"
+    r"|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}"
+    r"|\d{4}-\d{2}-\d{2}"
+    r"|\d{1,2}/\d{1,2}/\d{2,4})",
+    re.IGNORECASE,
+)
+
+
+def extract_request_date(text: str) -> Optional[str]:
+    """Extract and normalize ``(Date of request: <date>)`` to ``YYYY-MM-DD``."""
+    match = _REQUEST_DATE_PATTERN.search(text or "")
+    if not match:
+        return None
+    try:
+        return normalize_date_str(match.group(1).strip())
+    except (ValueError, TypeError):
+        return None
+
+
+def extract_deadline_date(text: str) -> Optional[str]:
+    """Extract and normalize a customer delivery deadline to ``YYYY-MM-DD``.
+
+    Strips any ``(Date of request: ...)`` clause first so request dates are
+    never mistaken for delivery deadlines.
+    """
+    cleaned = _REQUEST_DATE_PATTERN.sub(" ", text or "")
+    match = _DEADLINE_DATE_PATTERN.search(cleaned)
+    if not match:
+        return None
+    raw = match.group(1).strip()
+    # Strip ordinal suffixes (1st, 2nd, 3rd, 4th) and optional period after abbreviated month.
+    raw = re.sub(r"(\d{1,2})(?:st|nd|rd|th)\b", r"\1", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\b([A-Za-z]{3,4})\.\s+", r"\1 ", raw)
+    raw = re.sub(r"\bSept\s+", "Sep ", raw, flags=re.IGNORECASE)
+    try:
+        return normalize_date_str(raw)
+    except (ValueError, TypeError):
+        return None
+
+
 def get_min_stock_level(db_engine: Any, item_name: str) -> int:
     """Return the configured ``min_stock_level`` from ``inventory`` (0 if unseeded)."""
     df = pd.read_sql(

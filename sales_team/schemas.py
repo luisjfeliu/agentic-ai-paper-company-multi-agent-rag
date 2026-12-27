@@ -26,28 +26,13 @@ class PaperCompanyBackend:
         return {item["item_name"]: item for item in self.paper_supplies}
 
 
-@dataclass
-class OrderContext:
-    """Request-scoped context injected into pydantic-ai tools via ``RunContext``."""
+class RequestedOrderLine(BaseModel):
+    """Single customer-requested line parsed verbatim before catalog lookup."""
 
-    backend: PaperCompanyBackend
-    request_date: str
-    deadline_date: Optional[str] = None
-    customer_context: str = ""
-    requested_quantities: Optional[Dict[str, int]] = None
-    approved_quote_quantities: Optional[Dict[str, int]] = None
-    approved_sale_lines: Optional[Dict[str, Dict[str, Any]]] = None
-    restocked_items: Dict[str, int] = field(default_factory=dict)
-    restock_receipts: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    checked_items: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    committed_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    declined_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    uncertain_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    last_quote_calculation: Optional[Dict[str, Any]] = None
-    historical_quotes_checked: bool = False
-    financial_health_checked: bool = False
-    financial_health_ok: Optional[bool] = None
-    financial_health_snapshot: Optional[Dict[str, Any]] = None
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    requested_text: str
+    quantity: int = Field(gt=0)
 
 
 class ResolvedLineItem(BaseModel):
@@ -142,3 +127,32 @@ class FulfillmentReceipt(BaseModel):
     expected_delivery_date: Optional[str] = None
     customer_summary: str
     declined_items_summary: str = ""
+
+
+@dataclass
+class OrderContext:
+    """Request-scoped context injected into pydantic-ai tools via ``RunContext``."""
+
+    backend: PaperCompanyBackend
+    request_date: str
+    deadline_date: Optional[str] = None
+    customer_context: str = ""
+    requested_quantities: Optional[Dict[str, int]] = None
+    ambiguous_unit_items: Optional[Dict[str, int]] = None
+    approved_quote_quantities: Optional[Dict[str, int]] = None
+    approved_sale_lines: Optional[Dict[str, Dict[str, Any]]] = None
+    inventory_assessment: Optional[InventoryAssessment] = None
+    quote_proposal: Optional[QuoteProposal] = None
+    fulfillment_receipt: Optional[FulfillmentReceipt] = None
+    pending_verification: bool = False
+    restocked_items: Dict[str, int] = field(default_factory=dict)
+    restock_receipts: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    checked_items: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    committed_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    declined_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    uncertain_sales: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    last_quote_calculation: Optional[Dict[str, Any]] = None
+    historical_quotes_checked: bool = False
+    financial_health_checked: bool = False
+    financial_health_ok: Optional[bool] = None
+    financial_health_snapshot: Optional[Dict[str, Any]] = None

@@ -492,6 +492,22 @@ def place_restock_order(
             # Distinguish None (uninitialized direct call) from {} (explicitly empty order).
             if ctx.deps.requested_quantities is not None:
                 if item_name not in ctx.deps.requested_quantities:
+                    if (
+                        ctx.deps.ambiguous_unit_items
+                        and item_name in ctx.deps.ambiguous_unit_items
+                    ):
+                        return {
+                            "ordered": False,
+                            "item_name": item_name,
+                            "quantity": 0,
+                            "cost": 0.0,
+                            "new_stock": current,
+                            "estimated_delivery_date": None,
+                            "reason": (
+                                f"Rejected restock: '{item_name}' has an ambiguous packaging "
+                                "unit and requires unit clarification before ordering."
+                            ),
+                        }
                     return {
                         "ordered": False,
                         "item_name": item_name,
@@ -704,6 +720,14 @@ def validate_inventory_output(
                 "without a valid canonical_item_name."
             )
 
+        if line.status == "ambiguous_unit" and (
+            line.restock_ordered or line.restock_qty != 0
+        ):
+            raise ModelRetry(
+                f"Line '{line.requested_text}' with status='ambiguous_unit' must not "
+                "have restock_ordered=True or non-zero restock_qty."
+            )
+
         if line.status == "restocked":
             if (
                 not line.restock_ordered
@@ -772,13 +796,36 @@ def validate_inventory_output(
                     f"deadline ({effective_deadline})."
                 )
 
-    # Reconcile output against authoritative requested_quantities when initialized (including {}).
+    # Reconcile output against authoritative requested_quantities (and
+    # ambiguous_unit_items when separated by the orchestrator).
     if ctx.deps.requested_quantities is not None:
         output_totals_by_item: Dict[str, int] = {}
+        ambiguous_totals_by_item: Dict[str, int] = {}
         declined_statuses_by_item: Dict[str, str] = {}
+        separate_ambiguous = ctx.deps.ambiguous_unit_items is not None
         for line in output.items:
             if line.canonical_item_name:
+                if separate_ambiguous and line.status == "ambiguous_unit":
+                    if line.canonical_item_name not in ctx.deps.ambiguous_unit_items:
+                        raise ModelRetry(
+                            f"Item '{line.canonical_item_name}' is not listed as an "
+                            "ambiguous-unit item in the customer request."
+                        )
+                    ambiguous_totals_by_item[line.canonical_item_name] = (
+                        ambiguous_totals_by_item.get(line.canonical_item_name, 0)
+                        + int(line.quantity)
+                    )
+                    continue
+
                 if line.canonical_item_name not in ctx.deps.requested_quantities:
+                    if (
+                        separate_ambiguous
+                        and line.canonical_item_name in ctx.deps.ambiguous_unit_items
+                    ):
+                        raise ModelRetry(
+                            f"Item '{line.canonical_item_name}' has an ambiguous packaging "
+                            "unit and must be reported with status='ambiguous_unit'."
+                        )
                     raise ModelRetry(
                         f"Item '{line.canonical_item_name}' is not in the authorized "
                         "customer request. Only requested canonical items may appear "
@@ -790,6 +837,15 @@ def validate_inventory_output(
                 )
                 if line.status in {"unavailable", "deadline_missed"}:
                     declined_statuses_by_item[line.canonical_item_name] = line.status
+
+        if separate_ambiguous:
+            for amb_item, amb_qty in ctx.deps.ambiguous_unit_items.items():
+                got_amb = ambiguous_totals_by_item.get(amb_item, 0)
+                if got_amb != int(amb_qty):
+                    raise ModelRetry(
+                        f"Ambiguous-unit item '{amb_item}' requires {int(amb_qty)} units "
+                        f"with status='ambiguous_unit', but output accounted for {got_amb}."
+                    )
 
         for req_item, req_qty in ctx.deps.requested_quantities.items():
             got_qty = output_totals_by_item.get(req_item, 0)

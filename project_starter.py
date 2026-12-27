@@ -596,8 +596,10 @@ from sales_team import (
     PaperCompanyBackend,
     build_model,
     create_inventory_agent,
+    create_orchestrator_agent,
     create_quoting_agent,
     create_sales_fulfillment_agent,
+    handle_customer_request,
 )
 
 backend = PaperCompanyBackend(
@@ -617,6 +619,7 @@ _llm_model = None
 _inventory_agent = None
 _quoting_agent = None
 _sales_fulfillment_agent = None
+_orchestrator_agent = None
 
 
 def get_model():
@@ -651,7 +654,34 @@ def get_sales_fulfillment_agent():
     return _sales_fulfillment_agent
 
 
-# orchestrator_agent getter added in S07
+def get_orchestrator_agent():
+    """Lazily initialize and cache the Orchestrator Agent (S07)."""
+    global _orchestrator_agent
+    if _orchestrator_agent is None:
+        _orchestrator_agent = create_orchestrator_agent(
+            model=get_model(),
+            inventory_agent=get_inventory_agent(),
+            quoting_agent=get_quoting_agent(),
+            sales_fulfillment_agent=get_sales_fulfillment_agent(),
+        )
+    return _orchestrator_agent
+
+
+def call_multi_agent_system(
+    request_text: str,
+    request_date: str = None,
+    deadline_date: str = None,
+    customer_context: str = "",
+) -> str:
+    """Handle a customer quote request end-to-end using the 4-agent team."""
+    return handle_customer_request(
+        backend=backend,
+        orchestrator_agent=get_orchestrator_agent(),
+        request_text=request_text,
+        request_date=request_date,
+        deadline_date=deadline_date,
+        customer_context=customer_context,
+    )
 
 
 # Run your test scenarios by writing them here. Make sure to keep track of them.
@@ -659,7 +689,7 @@ def get_sales_fulfillment_agent():
 def run_test_scenarios():
     
     print("Initializing Database...")
-    init_database()
+    init_database(db_engine)
     try:
         quote_requests_sample = pd.read_csv("quote_requests_sample.csv")
         quote_requests_sample["request_date"] = pd.to_datetime(
@@ -685,6 +715,8 @@ def run_test_scenarios():
     ############
     ############
 
+    orchestrator = get_orchestrator_agent()
+
     results = []
     for idx, row in quote_requests_sample.iterrows():
         request_date = row["request_date"].strftime("%Y-%m-%d")
@@ -706,7 +738,16 @@ def run_test_scenarios():
         ############
         ############
 
-        # response = call_your_multi_agent_system(request_with_date)
+        customer_context = (
+            f"{row['job']} organizing {row['event']} (order size: {row['need_size']})"
+        )
+        response = handle_customer_request(
+            backend=backend,
+            orchestrator_agent=orchestrator,
+            request_text=request_with_date,
+            request_date=request_date,
+            customer_context=customer_context,
+        )
 
         # Update state
         report = generate_financial_report(request_date)
