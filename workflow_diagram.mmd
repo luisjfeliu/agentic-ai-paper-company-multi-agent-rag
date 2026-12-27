@@ -10,11 +10,11 @@
     'clusterBkg': '#f1f5f9',
     'clusterBorder': '#64748b'
   },
-  'themeCSS': '.flowchart-link { stroke: #64748b !important; stroke-width: 2.25px !important; } .marker { fill: #64748b !important; stroke: #64748b !important; } .cluster rect { rx: 8px !important; ry: 8px !important; } g.edgeLabel { border: none !important; background: transparent !important; } div.labelBkg { background-color: #e2e8f0 !important; opacity: 1 !important; border-radius: 5px !important; padding: 3px 8px !important; box-sizing: border-box !important; box-shadow: inset 0 0 0 1px #94a3b8 !important; } span.edgeLabel { background: transparent !important; border: none !important; padding: 0 !important; color: #0f172a !important; font-size: 13px !important; font-weight: 600 !important; } span.edgeLabel p, span.edgeLabel span { background: transparent !important; color: #0f172a !important; margin: 0 !important; padding: 0 !important; } .cluster-label span, .cluster-label p { font-size: 15px !important; font-weight: 700 !important; }',
+  'themeCSS': '.flowchart-link { stroke: #64748b !important; stroke-width: 2.25px !important; } .marker { fill: #64748b !important; stroke: #64748b !important; } .cluster rect { rx: 8px !important; ry: 8px !important; } g.edgeLabel { border: none !important; background: transparent !important; } div.labelBkg { background-color: #e2e8f0 !important; opacity: 1 !important; border-radius: 5px !important; padding: 3px 8px !important; box-sizing: border-box !important; box-shadow: inset 0 0 0 1px #94a3b8 !important; } span.edgeLabel { background: transparent !important; border: none !important; padding: 0 !important; color: #0f172a !important; font-size: 12.5px !important; font-weight: 600 !important; } span.edgeLabel p, span.edgeLabel span { background: transparent !important; color: #0f172a !important; margin: 0 !important; padding: 0 !important; } .cluster-label span, .cluster-label p { font-size: 15px !important; font-weight: 700 !important; }',
   'flowchart': {
     'curve': 'basis',
-    'nodeSpacing': 24,
-    'rankSpacing': 40,
+    'nodeSpacing': 26,
+    'rankSpacing': 42,
     'padding': 16,
     'htmlLabels': true,
     'wrappingWidth': 460
@@ -22,56 +22,61 @@
 }}%%
 flowchart TB
     %% ── TOP: Customer Inquiry ─────────────────────────────────────────────────
-    CUST["<div style='text-align:center; width:460px'><b>Customer Inquiry</b><br/>Request text + request_date (YYYY-MM-DD) + requested deadline</div>"]
+    CUST["<div style='text-align:center; width:540px'><b>Customer Inquiry</b><br/>Request text + request_date (YYYY-MM-DD) + deadline (strict 'before' = date − 1d)</div>"]
 
-    %% ── BAND 1: Orchestrator (Horizontal) ─────────────────────────────────────
-    subgraph ORCH_BOX["1. Orchestrator Agent (orchestrator_agent)  •  4 of 5 Max Agents  •  pydantic-ai"]
+    %% ── ORCHESTRATOR BAND (Control Hub) ───────────────────────────────────────
+    subgraph ORCH_BOX["1. Orchestrator Agent (orchestrator_agent)  •  4 of 5 Core Agents  •  pydantic-ai"]
         direction LR
-        ORCH["<div style='text-align:left; width:300px'><b>Coordinator &amp; Controller</b><br/>• Parses items, dates &amp; deadlines<br/>• Delegates via <b>RunContext[OrderContext]</b><br/>• Deterministic, customer-safe replies</div>"]
-        REJECT{"Fulfillable<br/>items?"}
-        RESP["<div style='text-align:left; width:275px'><b>Customer-Safe Response</b><br/>Fulfilled / Partial / Rejected / Pending<br/>• Itemized qty, pricing &amp; discounts<br/>• Delivery date or safe reason<br/><i>No cash, margins, costs, or errors</i></div>"]
-
-        ORCH --> REJECT
-        REJECT -.->|"No (skip quote &amp; sale)"| RESP
+        ORCH["<div style='text-align:left; width:290px'><b>Coordinator &amp; Controller</b><br/>• Parses items, dates &amp; deadlines<br/>• Delegates via <b>RunContext[OrderContext]</b><br/>• Sanitizes PII &amp; blocks internal leaks</div>"]
+        DEC{"Any fulfillable<br/>items?"}
+        RESP["<div style='text-align:left; width:280px'><b>Customer-Safe Response</b><br/>Fulfilled / Partial / Rejected / Pending<br/>• Deterministic qty, pricing &amp; discounts<br/>• Delivery date or safe reason<br/><i>No PII, cash, margins, or errors</i></div>"]
     end
 
-    CUST --> ORCH_BOX
+    CUST --> ORCH
 
-    %% ── BAND 2: 3 Worker Columns Left-to-Right (2 → 3 → 4) ────────────────────
-    subgraph WORKERS["Specialist Worker Agents  —  Sequential Delegation"]
-        direction LR
+    %% ── WORKER BAND (Orchestrator-Mediated Delegation) ────────────────────────
+    subgraph INV_BOX["2. Inventory Agent (inventory_agent)"]
+        direction TB
+        T_INV1["<div style='text-align:left; width:295px'><b>lookup_catalog_and_inventory</b><br/>Helper: <b>get_all_inventory</b> + paper_supplies<br/>In: item phrases, date<br/>Out: matches, duplicates, stock_map</div>"]
+        T_INV2["<div style='text-align:left; width:305px'><b>check_item_stock</b><br/>Helpers: <b>get_stock_level</b>,<br/><b>get_supplier_delivery_date</b><br/>In: item_name, qty, deadline<br/>Out: avail_by_deadline, earliest_date</div>"]
+        SHORT{"Shortfall?"}
+        T_INV3["<div style='text-align:left; width:295px'><b>estimate_restock_delivery</b><br/>Helper: <b>get_supplier_delivery_date</b><br/>In: shortfall, buffer, deadline<br/>Out: recommended_qty, meets_deadline</div>"]
+        T_INV4["<div style='text-align:left; width:305px'><b>place_restock_order</b><br/>Helpers: <b>get_cash_balance</b>, <b>get_stock_level</b>,<br/><b>get_supplier_delivery_date</b>,<br/><b>create_transaction('stock_orders')</b><br/>In: item, qty • Out: ordered, cost, eta</div>"]
+        INV_OUT["<div style='text-align:center; width:305px'><b>InventoryAssessment</b><br/>in_stock / restocked / unavailable /<br/>deadline_missed / ambiguous_unit /<br/>needs_approval</div>"]
 
-        subgraph INV_BOX["2. Inventory Agent"]
-            direction TB
-            INV["<div style='text-align:left; width:275px'><b>Catalog, Stock &amp; Restocking</b><br/>• Exact paper_supplies matching<br/>• Flags non-catalog, ambiguous_unit<br/>&nbsp;&nbsp;&amp; needs_approval items<br/>• Cash-checked stock_orders only</div>"]
-            T_INV1["<div style='text-align:left; width:275px'><b>lookup_catalog_and_inventory</b><br/>Resolve aliases &amp; stock snapshot<br/>Helper: <b>get_all_inventory</b> + catalog</div>"]
-            T_INV2["<div style='text-align:left; width:275px'><b>check_item_stock</b><br/>Dated availability &amp; min stock<br/>Helpers: <b>get_stock_level</b>,<br/><b>get_supplier_delivery_date</b></div>"]
-            T_INV3["<div style='text-align:left; width:275px'><b>estimate_restock_delivery</b><br/>Shortfall-first lead-time check<br/>Helper: <b>get_supplier_delivery_date</b></div>"]
-            T_INV4["<div style='text-align:left; width:275px'><b>place_restock_order</b><br/>Cash/deadline/approval-gated buy<br/>Helpers: <b>get_cash_balance</b>,<br/><b>get_stock_level</b>,<br/><b>get_supplier_delivery_date</b>,<br/><b>create_transaction('stock_orders')</b></div>"]
-            INV --> T_INV1 --> T_INV2 --> T_INV3 --> T_INV4
-        end
-
-        subgraph QUO_BOX["3. Quoting Agent"]
-            direction TB
-            QUO["<div style='text-align:left; width:260px'><b>History, Pricing &amp; Discounts</b><br/>• Filters -1/error history rows<br/>• Flags 100x scaling outliers<br/>• Bulk tiers: 0% / 5% / 8% / 10%<br/>&nbsp;&nbsp;(+ rounding when disc &amp; &gt;=$50)</div>"]
-            T_QUO1["<div style='text-align:left; width:260px'><b>find_historical_quotes</b><br/>Keyword search w/ fallback<br/>Helper: <b>search_quote_history</b></div>"]
-            T_QUO2["<div style='text-align:left; width:260px'><b>calculate_itemized_quote</b><br/>Deterministic catalog pricing<br/>Source: <b>paper_supplies</b> unit_price</div>"]
-            QUO --> T_QUO1 --> T_QUO2
-        end
-
-        subgraph SAL_BOX["4. Sales / Fulfillment Agent"]
-            direction TB
-            SAL["<div style='text-align:left; width:270px'><b>Health &amp; Order Finalization</b><br/>• Internal solvency check first<br/>• Re-checks approved lines &amp; stock<br/>• Idempotent commits + lock<br/>• Hides balances from LLM</div>"]
-            T_SAL1["<div style='text-align:left; width:270px'><b>review_financial_health</b><br/>Cash &amp; 46-SKU check (internal)<br/>Helpers: <b>get_cash_balance</b>,<br/><b>generate_financial_report</b>,<br/><b>get_all_inventory</b></div>"]
-            T_SAL2["<div style='text-align:left; width:270px'><b>finalize_sale_transaction</b><br/>Re-check dated stock &amp; commit<br/>Helpers: <b>get_stock_level</b>,<br/><b>get_supplier_delivery_date</b>,<br/><b>create_transaction('sales')</b></div>"]
-            SAL --> T_SAL1 --> T_SAL2
-        end
-
-        INV_BOX -->|"Step 2:<br/>InventoryAssessment"| QUO_BOX
-        QUO_BOX -->|"Step 3:<br/>QuoteProposal"| SAL_BOX
+        T_INV1 --> T_INV2 --> SHORT
+        SHORT -->|"No (covered)"| INV_OUT
+        SHORT -->|"Yes (approved SKU)"| T_INV3 --> T_INV4 --> INV_OUT
     end
 
-    %% ── BAND 3: Data & Persistence Layer (Horizontal Row) ─────────────────────
+    subgraph QUO_BOX["3. Quoting Agent (quoting_agent)"]
+        direction TB
+        T_QUO1["<div style='text-align:left; width:275px'><b>find_historical_quotes</b><br/>Helper: <b>search_quote_history</b><br/>In: keywords, limit (drops -1/errors)<br/>Out: clean matches, outlier_count</div>"]
+        T_QUO2["<div style='text-align:left; width:275px'><b>calculate_itemized_quote</b><br/>Source: <b>paper_supplies</b> unit_price<br/>In: approved fulfillable line_items<br/>Out: lines, 0/5/8/10% tier, final_total</div>"]
+        QUO_OUT["<div style='text-align:center; width:240px'><b>QuoteProposal</b><br/>Itemized prices, discount tier &amp; rounding</div>"]
+
+        T_QUO1 --> T_QUO2 --> QUO_OUT
+    end
+
+    subgraph SAL_BOX["4. Sales / Fulfillment Agent (sales_fulfillment_agent)"]
+        direction TB
+        T_SAL1["<div style='text-align:left; width:285px'><b>review_financial_health</b> (internal)<br/>Helpers: <b>get_cash_balance</b>,<br/><b>generate_financial_report</b>, <b>get_all_inventory</b><br/>In: date • Out: health_ok, status</div>"]
+        T_SAL2["<div style='text-align:left; width:295px'><b>finalize_sale_transaction</b><br/>Helpers: <b>get_stock_level</b>,<br/><b>get_supplier_delivery_date</b>,<br/><b>create_transaction('sales')</b><br/>In: item, qty, price • Out: committed, eta</div>"]
+        SAL_OUT["<div style='text-align:center; width:240px'><b>FulfillmentReceipt</b><br/>Committed/declined lines, total, eta</div>"]
+
+        T_SAL1 --> T_SAL2 --> SAL_OUT
+    end
+
+    %% ── Orchestrator-Mediated Control & Data Flow ─────────────────────────────
+    ORCH -->|"Step 1: delegate_inventory_check"| T_INV1
+    INV_OUT -->|"InventoryAssessment"| DEC
+    DEC -.->|"No (skip quote &amp; sale)"| RESP
+    DEC -->|"Yes — Step 2:<br/>delegate_quote_generation"| T_QUO1
+    QUO_OUT -->|"QuoteProposal<br/>(approved_sale_lines)"| ORCH
+    ORCH -->|"Step 3:<br/>delegate_sales_fulfillment"| T_SAL1
+    SAL_OUT -->|"FulfillmentReceipt"| RESP
+
+    %% ── BOTTOM: Data & Persistence Layer ──────────────────────────────────────
     subgraph DATA["Data & Persistence Layer  —  munder_difflin.db (SQLite) & In-Memory Catalog"]
         direction LR
         DB_CAT[("<b>paper_supplies</b><br/>46 catalog SKUs")]
@@ -81,34 +86,30 @@ flowchart TB
         DB_CAT ~~~ DB_INV ~~~ DB_Q ~~~ DB_TX
     end
 
-    ORCH_BOX -->|"Step 1: delegate_inventory_check<br/>Step 2: delegate_quote_generation<br/>Step 3: delegate_sales_fulfillment"| WORKERS
-    WORKERS -->|"SQLite reads/writes &amp; catalog lookup"| DATA
+    INV_BOX -->|"stock reads &amp; restock writes"| DATA
+    QUO_BOX -->|"history &amp; catalog reads"| DATA
+    SAL_BOX -->|"health reads &amp; sale writes"| DATA
 
     %% ── Dual Light/Dark Mode Styling ──────────────────────────────────────────
     classDef external fill:#e2e8f0,stroke:#475569,stroke-width:2px,color:#0f172a
     classDef orchNode fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
     classDef decisionNode fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f
-    classDef invAgent fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef outNode fill:#f1f5f9,stroke:#475569,stroke-width:1.75px,color:#0f172a
     classDef invTool fill:#ffffff,stroke:#22c55e,stroke-width:1.75px,color:#0f172a
-    classDef quoAgent fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
     classDef quoTool fill:#ffffff,stroke:#8b5cf6,stroke-width:1.75px,color:#0f172a
-    classDef salAgent fill:#ffedd5,stroke:#ea580c,stroke-width:2px,color:#7c2d12
     classDef salTool fill:#ffffff,stroke:#f97316,stroke-width:1.75px,color:#0f172a
     classDef dbNode fill:#e2e8f0,stroke:#475569,stroke-width:1.75px,color:#0f172a
 
     class CUST,RESP external
     class ORCH orchNode
-    class REJECT decisionNode
-    class INV invAgent
+    class DEC,SHORT decisionNode
+    class INV_OUT,QUO_OUT,SAL_OUT outNode
     class T_INV1,T_INV2,T_INV3,T_INV4 invTool
-    class QUO quoAgent
     class T_QUO1,T_QUO2 quoTool
-    class SAL salAgent
     class T_SAL1,T_SAL2 salTool
     class DB_CAT,DB_INV,DB_Q,DB_TX dbNode
 
     style ORCH_BOX fill:#eff6ff,stroke:#3b82f6,stroke-width:2px,color:#1e3a8a
-    style WORKERS fill:#f8fafc,stroke:#94a3b8,stroke-width:1.5px,stroke-dasharray:6 4,color:#334155
     style INV_BOX fill:#f0fdf4,stroke:#22c55e,stroke-width:2px,color:#14532d
     style QUO_BOX fill:#f5f3ff,stroke:#8b5cf6,stroke-width:2px,color:#4c1d95
     style SAL_BOX fill:#fff7ed,stroke:#f97316,stroke-width:2px,color:#7c2d12

@@ -4435,6 +4435,107 @@ class TestOrchestratorPipeline(unittest.TestCase):
         self.assertIn("10000 x tickets", rendered)
         self.assertNotIn("10000 x 10,000", rendered)
 
+    def test_non_catalog_decline_paths_scrub_pii_and_newlines(self):
+        pii_phrase_1 = "200 balloons\nfor Jane Doe jane@example.com 555-123-4567"
+        pii_phrase_2 = "50 custom mugs\nCall Bob Smith (555) 987-6543 bob@corp.org"
+        ctx = OrderContext(
+            backend=self.backend,
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            non_catalog_requests=[{"requested_text": pii_phrase_2, "quantity": 50}],
+            inventory_assessment=InventoryAssessment(
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                items=[
+                    ResolvedLineItem(
+                        requested_text=pii_phrase_1,
+                        canonical_item_name=None,
+                        quantity=200,
+                        status="unavailable",
+                    )
+                ],
+                has_fulfillable_items=False,
+                summary="Unavailable.",
+            ),
+            approved_quote_quantities={},
+        )
+        out = build_customer_response_from_context(ctx)
+        self.assertIn("200 x balloons (unavailable)", out)
+        self.assertIn("50 x requested non-catalog item (unavailable)", out)
+        for leak in (
+            "Jane Doe",
+            "jane@example.com",
+            "555-123-4567",
+            "Bob Smith",
+            "(555) 987-6543",
+            "bob@corp.org",
+            "custom mugs\n",
+        ):
+            self.assertNotIn(leak, out)
+
+        # Also verify validate_orchestrator_output blocks emails & phones in free text.
+        from sales_team.agents.orchestrator import validate_orchestrator_output
+
+        v_ctx = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                inventory_assessment=ctx.inventory_assessment,
+                approved_quote_quantities={},
+            )
+        )
+        with self.assertRaises(ModelRetry):
+            validate_orchestrator_output(v_ctx, "Contact jane@example.com for details.")
+        with self.assertRaises(ModelRetry):
+            validate_orchestrator_output(v_ctx, "Call 555-123-4567 for details.")
+
+    def test_strict_before_deadline_vs_inclusive_on_or_before_through_restock_and_sale(self):
+        # 500 Poster paper ordered on 2025-04-01 arrives on 2025-04-05.
+        strict_dl = extract_deadline_date("Need 500 poster paper before April 5, 2025.")
+        incl_dl = extract_deadline_date("Need 500 poster paper on or before April 5, 2025.")
+        by_dl = extract_deadline_date("Need 500 poster paper by April 5, 2025.")
+        self.assertEqual(strict_dl, "2025-04-04")
+        self.assertEqual(incl_dl, "2025-04-05")
+        self.assertEqual(by_dl, "2025-04-05")
+
+        # Strict "before April 5" -> normalized to 2025-04-04 -> restock misses deadline.
+        ctx_strict = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date=strict_dl,
+                requested_quantities={"Poster paper": 500},
+                approved_sale_lines={"Poster paper": {"quantity": 500, "total_price": 118.0}},
+            )
+        )
+        est_strict = estimate_restock_delivery(ctx_strict, quantity=500)
+        self.assertFalse(est_strict["meets_deadline"])
+        self.assertEqual(est_strict["estimated_delivery_date"], "2025-04-05")
+        ord_strict = place_restock_order(ctx_strict, "Poster paper", 500)
+        self.assertFalse(ord_strict["ordered"])
+        review_financial_health(ctx_strict)
+        sale_strict = finalize_sale_transaction(ctx_strict, "Poster paper", 500, 118.0)
+        self.assertFalse(sale_strict["committed"])
+
+        # Inclusive "on or before April 5" -> 2025-04-05 -> restock & sale succeed!
+        ctx_incl = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date=incl_dl,
+                requested_quantities={"Poster paper": 500},
+                approved_sale_lines={"Poster paper": {"quantity": 500, "total_price": 118.0}},
+            )
+        )
+        est_incl = estimate_restock_delivery(ctx_incl, quantity=500)
+        self.assertTrue(est_incl["meets_deadline"])
+        ord_incl = place_restock_order(ctx_incl, "Poster paper", 500)
+        self.assertTrue(ord_incl["ordered"])
+        review_financial_health(ctx_incl)
+        sale_incl = finalize_sale_transaction(ctx_incl, "Poster paper", 500, 118.0)
+        self.assertTrue(sale_incl["committed"])
+        self.assertEqual(sale_incl["confirmed_delivery_date"], "2025-04-05")
+
 
 if __name__ == "__main__":
     unittest.main()

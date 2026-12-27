@@ -1,6 +1,6 @@
 """Date normalization and deterministic catalog item resolution helpers."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -166,7 +166,7 @@ _REQUEST_DATE_PATTERN = re.compile(
 )
 
 _DEADLINE_DATE_PATTERN = re.compile(
-    r"\b(?:on\s+or\s+before|no\s+later\s+than|before|by|due)\s+"
+    r"\b(on\s+or\s+before|no\s+later\s+than|before|by|due)\s+"
     r"((?:January|February|March|April|May|June|July|August|September|October|November|December"
     r"|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}"
     r"|\d{4}-\d{2}-\d{2}"
@@ -190,19 +190,26 @@ def extract_deadline_date(text: str) -> Optional[str]:
     """Extract and normalize a customer delivery deadline to ``YYYY-MM-DD``.
 
     Strips any ``(Date of request: ...)`` clause first so request dates are
-    never mistaken for delivery deadlines.
+    never mistaken for delivery deadlines. Strict ``before <date>`` (when not
+    preceded by ``on or``) is normalized to the previous calendar day so an
+    arrival on ``<date>`` itself fails the deadline check.
     """
     cleaned = _REQUEST_DATE_PATTERN.sub(" ", text or "")
     match = _DEADLINE_DATE_PATTERN.search(cleaned)
     if not match:
         return None
-    raw = match.group(1).strip()
+    qualifier = re.sub(r"\s+", " ", match.group(1).strip().lower())
+    raw = match.group(2).strip()
     # Strip ordinal suffixes (1st, 2nd, 3rd, 4th) and optional period after abbreviated month.
     raw = re.sub(r"(\d{1,2})(?:st|nd|rd|th)\b", r"\1", raw, flags=re.IGNORECASE)
     raw = re.sub(r"\b([A-Za-z]{3,4})\.\s+", r"\1 ", raw)
     raw = re.sub(r"\bSept\s+", "Sep ", raw, flags=re.IGNORECASE)
     try:
-        return normalize_date_str(raw)
+        normalized = normalize_date_str(raw)
+        if qualifier == "before":
+            dt = datetime.strptime(normalized, "%Y-%m-%d") - timedelta(days=1)
+            return dt.strftime("%Y-%m-%d")
+        return normalized
     except (ValueError, TypeError):
         return None
 

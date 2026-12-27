@@ -14,6 +14,7 @@ from sales_team.agents.sales import (
     build_receipt_from_context,
 )
 from sales_team.catalog import (
+    NON_CATALOG_KEYWORDS,
     detect_ambiguous_unit,
     extract_deadline_date,
     extract_request_date,
@@ -55,6 +56,30 @@ DEFINITIVE_REJECT_PHRASES = (
 )
 
 _DOLLAR_AMOUNT_RE = re.compile(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)")
+
+# Contact / PII / multi-line injection detectors for customer-safe output.
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}(?!\d)"
+)
+_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+_CONTACT_MARKER_RE = re.compile(
+    r"\b(?:contact|call|email|e-mail|phone|tel|text|reach|attn|mr\.?|mrs\.?|ms\.?|dr\.?)\b"
+    r"|\b(?:for|from|deliver\s+to|ship\s+to)\s+[A-Z][a-z]+\s+[A-Z][a-z]+\b",
+    re.IGNORECASE,
+)
+_NON_CATALOG_DISPLAY_NAMES = {
+    "balloon": "balloons",
+    "ticket": "tickets",
+    "cardboard": "cardboard",
+    "sticker": "stickers",
+    "vinyl": "vinyl supplies",
+    "frame": "frames",
+    "magazine": "magazines",
+    "straw": "straws",
+    "paper clip": "paper clips",
+    "paperclip": "paper clips",
+}
 
 ORCHESTRATOR_SYSTEM_PROMPT = """
 You are the Orchestrator Agent (customer coordinator) for Beaver's Choice Paper Company
@@ -131,11 +156,16 @@ def _allowed_customer_amounts(ctx: OrderContext) -> set[float]:
 
 
 def _find_unsafe_token(text: str, ctx: OrderContext) -> Optional[str]:
-    """Return the first forbidden term or leaked internal dollar figure, if any."""
+    """Return the first forbidden term, PII pattern, or leaked internal figure."""
     lower = text.lower()
     for term in FORBIDDEN_CUSTOMER_TERMS + EXTRA_FORBIDDEN_ORCHESTRATOR_TOKENS:
         if term in lower:
             return term
+
+    if _EMAIL_RE.search(text):
+        return "email address"
+    if _PHONE_RE.search(text):
+        return "phone number"
 
     snap = ctx.financial_health_snapshot
     if snap:
@@ -248,6 +278,46 @@ def _strip_leading_quantity(text: str, quantity: int) -> str:
         if updated and updated != cleaned:
             return updated
     return cleaned
+
+
+def _sanitize_non_catalog_label(
+    raw_text: str, quantity: int, ctx: OrderContext
+) -> str:
+    """Return a clean product-only label without contact data, PII, or newlines."""
+    original = raw_text or ""
+    has_newline = "\n" in original or "\r" in original
+    single_line = re.sub(r"\s+", " ", original).strip()
+    cleaned = _strip_leading_quantity(single_line, quantity)
+
+    # Also detect standalone "First Last" capitalized contact names in untrusted phrases.
+    # Avoid tripping on harmless phrasing like "A3 Paper" by checking two alpha words >= 2 chars.
+    has_contact_info = (
+        has_newline
+        or bool(_EMAIL_RE.search(cleaned))
+        or bool(_PHONE_RE.search(cleaned))
+        or bool(_URL_RE.search(cleaned))
+        or bool(_CONTACT_MARKER_RE.search(cleaned))
+    )
+    is_unsafe = (
+        not cleaned
+        or len(cleaned) > 80
+        or has_contact_info
+        or not _is_text_customer_safe(cleaned, ctx)
+    )
+    if is_unsafe:
+        low = cleaned.lower()
+        for kw in NON_CATALOG_KEYWORDS:
+            if kw in low:
+                return _NON_CATALOG_DISPLAY_NAMES.get(kw, kw)
+        if re.search(r"\ba3\b", low) and "paper" in low:
+            return "A3 paper"
+        if re.search(r"\bbags?\b", low) and "party" not in low:
+            return "paper bags"
+        return "requested non-catalog item"
+
+    # Strip any trailing punctuation noise and keep length reasonable.
+    cleaned = cleaned.strip(" .,;:-")
+    return cleaned[:60].strip() or "requested non-catalog item"
 
 
 def _safe_inventory_decline_reason(
@@ -410,12 +480,12 @@ def build_customer_response_from_context(ctx: OrderContext) -> str:
                 "ambiguous_unit",
                 "needs_approval",
             }:
-                raw_label = item.canonical_item_name or item.requested_text
-                label = (
-                    raw_label
-                    if item.canonical_item_name
-                    else _strip_leading_quantity(raw_label, item.quantity)
-                )
+                if item.canonical_item_name:
+                    label = item.canonical_item_name
+                else:
+                    label = _sanitize_non_catalog_label(
+                        item.requested_text, item.quantity, ctx
+                    )
                 safe_reason = _safe_inventory_decline_reason(
                     item.status,
                     item.canonical_item_name,
@@ -430,6 +500,7 @@ def build_customer_response_from_context(ctx: OrderContext) -> str:
                 seen_unfulfilled_text.add(
                     _strip_leading_quantity(item.requested_text, item.quantity).lower()
                 )
+                seen_unfulfilled_text.add(label.lower())
                 if item.canonical_item_name:
                     seen_unfulfilled_text.add(item.canonical_item_name.strip().lower())
 
@@ -439,15 +510,18 @@ def build_customer_response_from_context(ctx: OrderContext) -> str:
         if not req_txt:
             continue
         qty = int(raw_nc.get("quantity", 1))
-        display_txt = _strip_leading_quantity(req_txt, qty)
+        display_txt = _sanitize_non_catalog_label(req_txt, qty, ctx)
+        stripped_raw = _strip_leading_quantity(req_txt, qty).lower()
         if (
             req_txt.lower() not in seen_unfulfilled_text
+            and stripped_raw not in seen_unfulfilled_text
             and display_txt.lower() not in seen_unfulfilled_text
         ):
             unfulfilled_lines.append(
                 f"- {qty} x {display_txt} (unavailable): Not carried in our catalog."
             )
             seen_unfulfilled_text.add(req_txt.lower())
+            seen_unfulfilled_text.add(stripped_raw)
             seen_unfulfilled_text.add(display_txt.lower())
 
     # Add sales-stage declined / unattempted lines using tool-recorded reasons (never model prose).
