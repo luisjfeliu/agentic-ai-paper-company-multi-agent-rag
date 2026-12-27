@@ -3,12 +3,13 @@
   'themeVariables': {
     'fontFamily': 'Helvetica, Arial, sans-serif',
     'fontSize': '13px',
-    'primaryTextColor': '#1e293b',
-    'lineColor': '#475569',
-    'edgeLabelBackground': '#ffffff',
-    'clusterBkg': '#ffffff',
-    'clusterBorder': '#94a3b8'
+    'primaryTextColor': '#0f172a',
+    'lineColor': '#7c8ea6',
+    'edgeLabelBackground': '#f1f5f9',
+    'clusterBkg': '#f1f5f9',
+    'clusterBorder': '#64748b'
   },
+  'themeCSS': '.flowchart-link { stroke: #7c8ea6 !important; stroke-width: 2px !important; } .marker { fill: #7c8ea6 !important; stroke: #7c8ea6 !important; } g.edgeLabel { border: none !important; background: transparent !important; } div.labelBkg { background-color: #e2e8f0 !important; opacity: 1 !important; border-radius: 5px !important; padding: 2px 6px !important; box-sizing: border-box !important; box-shadow: inset 0 0 0 1px #94a3b8 !important; } span.edgeLabel { background: transparent !important; border: none !important; padding: 0 !important; color: #0f172a !important; } span.edgeLabel p, span.edgeLabel span { background: transparent !important; color: #0f172a !important; margin: 0 !important; padding: 0 !important; }',
   'flowchart': {
     'curve': 'basis',
     'nodeSpacing': 26,
@@ -109,17 +110,17 @@ flowchart TB
     T_SAL1 --> DB_TX
     T_SAL2 --> DB_TX
 
-    %% ── Styling ───────────────────────────────────────────────────────────────
-    classDef external fill:#f1f5f9,stroke:#334155,stroke-width:2px,color:#0f172a
-    classDef orchNode fill:#dbeafe,stroke:#1d4ed8,stroke-width:2px,color:#1e3a8a
-    classDef decisionNode fill:#fef3c7,stroke:#b45309,stroke-width:2px,color:#78350f
-    classDef invAgent fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#14532d
-    classDef invTool fill:#ffffff,stroke:#16a34a,stroke-width:1.5px,color:#14532d
-    classDef quoAgent fill:#ede9fe,stroke:#6d28d9,stroke-width:2px,color:#4c1d95
-    classDef quoTool fill:#ffffff,stroke:#7c3aed,stroke-width:1.5px,color:#4c1d95
-    classDef salAgent fill:#ffedd5,stroke:#c2410c,stroke-width:2px,color:#7c2d12
-    classDef salTool fill:#ffffff,stroke:#ea580c,stroke-width:1.5px,color:#7c2d12
-    classDef dbNode fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
+    %% ── Styling (Dual Light/Dark Mode Friendly — Opaque Cards + Mid-Slate Edges)
+    classDef external fill:#e2e8f0,stroke:#475569,stroke-width:2px,color:#0f172a
+    classDef orchNode fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef decisionNode fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f
+    classDef invAgent fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef invTool fill:#f8fafc,stroke:#22c55e,stroke-width:1.75px,color:#14532d
+    classDef quoAgent fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+    classDef quoTool fill:#f8fafc,stroke:#8b5cf6,stroke-width:1.75px,color:#4c1d95
+    classDef salAgent fill:#ffedd5,stroke:#ea580c,stroke-width:2px,color:#7c2d12
+    classDef salTool fill:#f8fafc,stroke:#f97316,stroke-width:1.75px,color:#7c2d12
+    classDef dbNode fill:#e2e8f0,stroke:#475569,stroke-width:1.75px,color:#0f172a
 
     class CUST,RESP external
     class ORCH orchNode
@@ -132,8 +133,8 @@ flowchart TB
     class T_SAL1,T_SAL2 salTool
     class DB_CAT,DB_INV,DB_TX,DB_Q dbNode
 
-    style ORCH_BOX fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
-    style INV_BOX fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#14532d
-    style QUO_BOX fill:#f5f3ff,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
-    style SAL_BOX fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#7c2d12
-    style DATA fill:#f8fafc,stroke:#64748b,stroke-width:2px,color:#334155
+    style ORCH_BOX fill:#eff6ff,stroke:#3b82f6,stroke-width:2px,color:#1e3a8a
+    style INV_BOX fill:#f0fdf4,stroke:#22c55e,stroke-width:2px,color:#14532d
+    style QUO_BOX fill:#f5f3ff,stroke:#8b5cf6,stroke-width:2px,color:#4c1d95
+    style SAL_BOX fill:#fff7ed,stroke:#f97316,stroke-width:2px,color:#7c2d12
+    style DATA fill:#f1f5f9,stroke:#64748b,stroke-width:2px,color:#1e293b
