@@ -1,13 +1,20 @@
 import pandas as pd
 import numpy as np
 import os
+import re
 import time
 import dotenv
 import ast
+from dataclasses import dataclass, field
 from sqlalchemy.sql import text
 from datetime import datetime, timedelta
-from typing import Dict, List, Union
+from typing import Dict, List, Literal, Optional, Union
 from sqlalchemy import create_engine, Engine
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.settings import ModelSettings
 
 # Create an SQLite database
 db_engine = create_engine("sqlite:///munder_difflin.db")
@@ -589,23 +596,542 @@ def search_quote_history(search_terms: List[str], limit: int = 5) -> List[Dict]:
 ########################
 
 
-# Set up and load your env parameters and instantiate your model.
+# ---------------------------------------------------------------------------
+# 1. Environment & Model Configuration
+# ---------------------------------------------------------------------------
+
+DEFAULT_OPENAI_BASE_URL = "https://openai.vocareum.com/v1"
+DEFAULT_MODEL_NAME = "gpt-6-luna"
 
 
-"""Set up tools for your agents to use, these should be methods that combine the database functions above
- and apply criteria to them to ensure that the flow of the system is correct."""
+def build_model() -> OpenAIChatModel:
+    """Load credentials from .env and instantiate the pydantic-ai chat model.
+
+    Uses ``UDACITY_OPENAI_API_KEY`` (with fallback to ``OPENAI_API_KEY``) and
+    configures ``thinking=False`` alongside ``reasoning_effort="none"``, which
+    is required by ``pydantic-ai`` 2.x for ``gpt-6-luna`` tool calls over Chat
+    Completions.
+    """
+    dotenv.load_dotenv(".env")
+    api_key = os.getenv("UDACITY_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            "Missing API key: set UDACITY_OPENAI_API_KEY (or OPENAI_API_KEY) in .env."
+        )
+    base_url = os.getenv("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL)
+    provider = OpenAIProvider(base_url=base_url, api_key=api_key)
+    return OpenAIChatModel(
+        model_name=DEFAULT_MODEL_NAME,
+        provider=provider,
+        settings=ModelSettings(
+            thinking=False,
+            extra_body={"reasoning_effort": "none"},
+        ),
+    )
 
 
-# Tools for inventory agent
+llm_model = build_model()
 
 
-# Tools for quoting agent
+# ---------------------------------------------------------------------------
+# 2. Date & Catalog Resolution Helpers
+# ---------------------------------------------------------------------------
+
+CATALOG_BY_NAME: Dict[str, dict] = {
+    item["item_name"]: item for item in paper_supplies
+}
+
+# Explicit keywords for items known not to be carried in paper_supplies.
+NON_CATALOG_KEYWORDS = (
+    "balloon",
+    "ticket",
+    "cardboard",
+)
+
+# Ordered alias rules mapping customer phrasing to exact paper_supplies names.
+# More specific phrases must appear before generic ones.
+CATALOG_ALIAS_RULES: List[tuple[tuple[str, ...], str]] = [
+    (("24x36",), "Large poster paper (24x36 inches)"),
+    (("24\" x 36\"",), "Large poster paper (24x36 inches)"),
+    (("24\"x36\"",), "Large poster paper (24x36 inches)"),
+    (("large poster",), "Large poster paper (24x36 inches)"),
+    (("36-inch", "banner"), "Rolls of banner paper (36-inch width)"),
+    (("rolls of banner",), "Rolls of banner paper (36-inch width)"),
+    (("banner paper",), "Banner paper"),
+    (("220 gsm", "poster"), "220 gsm poster paper"),
+    (("250 gsm", "cardstock"), "250 gsm cardstock"),
+    (("100 lb", "cover"), "100 lb cover stock"),
+    (("cover stock",), "100 lb cover stock"),
+    (("80 lb", "text"), "80 lb text paper"),
+    (("text paper",), "80 lb text paper"),
+    (("washi tape",), "Decorative adhesive tape (washi tape)"),
+    (("decorative adhesive tape",), "Decorative adhesive tape (washi tape)"),
+    (("party bag",), "Paper party bags"),
+    (("name tag",), "Name tags with lanyards"),
+    (("lanyard",), "Name tags with lanyards"),
+    (("presentation folder",), "Presentation folders"),
+    (("invitation card",), "Invitation cards"),
+    (("sticky note",), "Sticky notes"),
+    (("notepad",), "Notepads"),
+    (("flyer",), "Flyers"),
+    (("streamer",), "Party streamers"),
+    (("table cover",), "Table covers"),
+    (("envelope",), "Envelopes"),
+    (("napkin",), "Paper napkins"),
+    (("paper plate",), "Paper plates"),
+    (("disposable cup",), "Disposable cups"),
+    (("paper cup",), "Paper cups"),
+    (("photo paper",), "Photo paper"),
+    (("glossy",), "Glossy paper"),
+    (("matte",), "Matte paper"),
+    (("construction paper",), "Construction paper"),
+    (("wrapping paper",), "Wrapping paper"),
+    (("glitter paper",), "Glitter paper"),
+    (("decorative paper",), "Decorative paper"),
+    (("letterhead",), "Letterhead paper"),
+    (("legal-size",), "Legal-size paper"),
+    (("legal size",), "Legal-size paper"),
+    (("letter-sized",), "Letter-sized paper"),
+    (("letter size",), "Letter-sized paper"),
+    (("crepe paper",), "Crepe paper"),
+    (("uncoated paper",), "Uncoated paper"),
+    (("butcher paper",), "Butcher paper"),
+    (("bright-colored",), "Bright-colored paper"),
+    (("bright colored",), "Bright-colored paper"),
+    (("patterned paper",), "Patterned paper"),
+    (("eco-friendly paper",), "Eco-friendly paper"),
+    (("eco friendly paper",), "Eco-friendly paper"),
+    (("heavyweight paper",), "Heavyweight paper"),
+    (("kraft paper",), "Kraft paper"),
+    (("poster",), "Poster paper"),
+    (("cardstock",), "Cardstock"),
+    (("colored paper",), "Colored paper"),
+    (("colorful paper",), "Colored paper"),
+    (("recycled paper",), "Recycled paper"),
+    (("a4", "printer"), "A4 paper"),
+    (("a4", "printing"), "A4 paper"),
+    (("a4", "white"), "A4 paper"),
+    (("a4 paper",), "A4 paper"),
+    (("standard copy paper",), "Standard copy paper"),
+    (("standard printer paper",), "Standard copy paper"),
+    (("standard printing paper",), "Standard copy paper"),
+    (("white printer paper",), "Standard copy paper"),
+    (("copy paper",), "Standard copy paper"),
+    (("printer paper",), "Standard copy paper"),
+    (("printing paper",), "Standard copy paper"),
+]
 
 
-# Tools for ordering agent
+def normalize_date_str(date_value: Union[str, datetime]) -> str:
+    """Normalize a date string or datetime object strictly to ``YYYY-MM-DD``.
+
+    SQLite compares ``transaction_date`` lexicographically, so all dates passed
+    to database helper functions must use ``YYYY-MM-DD`` (no ``T00:00:00``
+    suffix) to ensure same-day transactions match ``<=`` filters.
+    """
+    if isinstance(date_value, datetime):
+        return date_value.strftime("%Y-%m-%d")
+    raw = str(date_value).strip()
+    if not raw:
+        raise ValueError("Date value must not be empty.")
+    date_part = raw.split("T")[0].strip()
+    for fmt in ("%Y-%m-%d", "%m/%d/%y", "%m/%d/%Y", "%B %d, %Y", "%b %d, %Y"):
+        try:
+            return datetime.strptime(date_part, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return datetime.fromisoformat(date_part).strftime("%Y-%m-%d")
 
 
-# Set up your agents and create an orchestration agent that will manage them.
+def get_min_stock_level(item_name: str) -> int:
+    """Return the configured ``min_stock_level`` from ``inventory`` (0 if unseeded)."""
+    df = pd.read_sql(
+        "SELECT min_stock_level FROM inventory WHERE item_name = :item_name",
+        db_engine,
+        params={"item_name": item_name},
+    )
+    if df.empty or pd.isna(df["min_stock_level"].iloc[0]):
+        return 0
+    return int(df["min_stock_level"].iloc[0])
+
+
+def resolve_catalog_item(query: str) -> Dict[str, Union[bool, str, float, None]]:
+    """Resolve free-text item phrasing to an exact ``paper_supplies`` catalog entry.
+
+    Returns a dictionary containing ``query``, ``matched``, ``item_name``,
+    ``category``, ``unit_price``, and ``match_note``. Non-catalog items (such as
+    balloons, tickets, cardboard, or plain A3 paper without a matching finish)
+    are explicitly rejected with ``matched=False`` and ``item_name=None``.
+    """
+    cleaned = re.sub(r"\s+", " ", query.strip())
+    lower = cleaned.lower()
+
+    if not lower:
+        return {
+            "query": query,
+            "matched": False,
+            "item_name": None,
+            "category": None,
+            "unit_price": None,
+            "match_note": "Empty item query.",
+        }
+
+    # 1. Exact case-insensitive catalog match
+    for catalog_name, entry in CATALOG_BY_NAME.items():
+        if lower == catalog_name.lower():
+            return {
+                "query": query,
+                "matched": True,
+                "item_name": catalog_name,
+                "category": entry["category"],
+                "unit_price": float(entry["unit_price"]),
+                "match_note": "Exact catalog match.",
+            }
+
+    # 2. Explicit non-catalog rejection guard
+    for bad_kw in NON_CATALOG_KEYWORDS:
+        if bad_kw in lower:
+            return {
+                "query": query,
+                "matched": False,
+                "item_name": None,
+                "category": None,
+                "unit_price": None,
+                "match_note": f"Not carried in catalog (non-catalog item: '{bad_kw}').",
+            }
+
+    # 3. Reject bare A3 paper when no matching finish/attribute SKU exists
+    if re.search(r"\ba3\b", lower) and not any(
+        finish in lower for finish in ("glossy", "matte", "colored", "color", "poster")
+    ):
+        return {
+            "query": query,
+            "matched": False,
+            "item_name": None,
+            "category": None,
+            "unit_price": None,
+            "match_note": "No plain A3 paper SKU is carried in the catalog.",
+        }
+
+    # 4. Deterministic alias/phrase matching (all keywords in rule must appear)
+    for keywords, target_name in CATALOG_ALIAS_RULES:
+        if all(kw in lower for kw in keywords):
+            entry = CATALOG_BY_NAME[target_name]
+            note = f"Mapped alias '{cleaned}' to catalog item '{target_name}'."
+            if target_name == "Cardstock" and "recycled" in lower:
+                note += " Note: exact recycled cardstock SKU is unavailable; matched standard Cardstock."
+            if re.search(r"\b(a3|a5)\b", lower):
+                note += " Note: size variant matched to closest catalog finish/type."
+            return {
+                "query": query,
+                "matched": True,
+                "item_name": target_name,
+                "category": entry["category"],
+                "unit_price": float(entry["unit_price"]),
+                "match_note": note,
+            }
+
+    return {
+        "query": query,
+        "matched": False,
+        "item_name": None,
+        "category": None,
+        "unit_price": None,
+        "match_note": f"No matching catalog item found for '{cleaned}'.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Shared Pydantic Data Contracts (aligned with S03 architecture spec)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class OrderContext:
+    """Request-scoped context injected into pydantic-ai tools via RunContext."""
+
+    request_date: str
+    deadline_date: Optional[str] = None
+    customer_context: str = ""
+    restocked_items: Dict[str, int] = field(default_factory=dict)
+
+
+class ResolvedLineItem(BaseModel):
+    """Inventory assessment for a single customer-requested line item."""
+
+    requested_text: str
+    canonical_item_name: Optional[str] = None
+    quantity: int
+    unit_price: Optional[float] = None
+    on_hand_stock: int = 0
+    restock_qty: int = 0
+    restock_ordered: bool = False
+    estimated_delivery_date: Optional[str] = None
+    status: Literal[
+        "in_stock", "restocked", "unavailable", "deadline_missed", "ambiguous_unit"
+    ]
+    note: str = ""
+
+
+class InventoryAssessment(BaseModel):
+    """Structured output returned by the Inventory Agent."""
+
+    request_date: str
+    deadline_date: Optional[str] = None
+    items: List[ResolvedLineItem]
+    has_fulfillable_items: bool
+    summary: str = Field(
+        description="Concise internal summary of stock checks, restocks, and blockers."
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Inventory Agent & Tools (S04)
+# ---------------------------------------------------------------------------
+
+INVENTORY_SYSTEM_PROMPT = """
+You are the Inventory Agent for Munder Difflin / Beaver's Choice Paper Company.
+Your sole responsibilities are catalog resolution, stock checks, supplier lead-time
+estimation, and placing cash-checked supplier restock orders (stock_orders).
+
+Follow this exact workflow for every request:
+1. Call `lookup_catalog_and_inventory` with all customer-requested item phrases.
+2. For each item where `matched` is False, do NOT substitute an unrelated product.
+   Record `canonical_item_name=None`, `status="unavailable"`, `restock_ordered=False`,
+   and copy the reason into `note`.
+3. For each item where `matched` is True, call `check_item_stock` with the exact
+   `item_name` from the catalog.
+   - If the request specifies an ambiguous unit like "reams" or "packets" without
+     a clear sheet count, note it clearly in `note` (and use `status="ambiguous_unit"`
+     if the exact unit count cannot be fulfilled cleanly).
+   - If `current_stock >= requested_quantity`:
+     mark `status="in_stock"`, `restock_qty=0`, `restock_ordered=False`,
+     `estimated_delivery_date=request_date`.
+   - If `current_stock < requested_quantity`:
+     compute `shortfall = requested_quantity - current_stock`.
+     If `min_stock_level > 0`, you may add buffer to leave `min_stock_level` on hand
+     after fulfillment (`order_qty = shortfall + min_stock_level`), otherwise
+     (`min_stock_level == 0`, unseeded item) set `order_qty = shortfall`.
+     Call `estimate_restock_delivery` with `order_qty` and the customer `deadline_date`.
+     - If `meets_deadline` is True (or no deadline was specified):
+       call `place_restock_order` with exact `item_name`, `order_qty`, and `deadline_date`.
+       If `ordered` is True, mark `status="restocked"`, `restock_ordered=True`,
+       `restock_qty=order_qty`, and record `estimated_delivery_date`.
+       If `ordered` is False (e.g., insufficient cash), mark `status="unavailable"`
+       with the reason in `note`.
+     - If `meets_deadline` is False:
+       do NOT call `place_restock_order`. Mark `status="deadline_missed"`,
+       `restock_ordered=False`, `restock_qty=0`, and record `estimated_delivery_date`.
+4. Set `has_fulfillable_items` to True only if at least one item has
+   `status` in {"in_stock", "restocked"}.
+5. Never expose internal cash balances inside customer-facing wording; report factual
+   stock/restock details cleanly in `InventoryAssessment`.
+6. Always use exact `paper_supplies` item names and `YYYY-MM-DD` date strings.
+""".strip()
+
+inventory_agent = Agent(
+    llm_model,
+    deps_type=OrderContext,
+    output_type=InventoryAssessment,
+    system_prompt=INVENTORY_SYSTEM_PROMPT,
+)
+
+
+@inventory_agent.tool
+def lookup_catalog_and_inventory(
+    ctx: RunContext[OrderContext], item_queries: List[str]
+) -> Dict:
+    """Resolve requested item phrases against ``paper_supplies`` and snapshot stock.
+
+    Wraps starter helper ``get_all_inventory(as_of_date)``.
+    """
+    as_of_date = normalize_date_str(ctx.deps.request_date)
+    matches = [resolve_catalog_item(q) for q in item_queries]
+    stock_snapshot = get_all_inventory(as_of_date)
+    return {
+        "as_of_date": as_of_date,
+        "catalog_matches": matches,
+        "stock_map": {k: int(v) for k, v in stock_snapshot.items()},
+    }
+
+
+@inventory_agent.tool
+def check_item_stock(ctx: RunContext[OrderContext], item_name: str) -> Dict:
+    """Return exact stock level and ``min_stock_level`` for one catalog item.
+
+    Wraps starter helper ``get_stock_level(item_name, as_of_date)``.
+    """
+    as_of_date = normalize_date_str(ctx.deps.request_date)
+    if item_name not in CATALOG_BY_NAME:
+        return {
+            "item_name": item_name,
+            "in_catalog": False,
+            "as_of_date": as_of_date,
+            "current_stock": 0,
+            "min_stock_level": 0,
+            "note": "Exact item name not found in paper_supplies catalog.",
+        }
+    stock_df = get_stock_level(item_name, as_of_date)
+    raw_stock = stock_df["current_stock"].iloc[0] if not stock_df.empty else 0
+    current_stock = int(raw_stock) if not pd.isna(raw_stock) else 0
+    min_level = get_min_stock_level(item_name)
+    return {
+        "item_name": item_name,
+        "in_catalog": True,
+        "as_of_date": as_of_date,
+        "current_stock": current_stock,
+        "min_stock_level": min_level,
+        "below_min_stock": bool(min_level > 0 and current_stock < min_level),
+    }
+
+
+@inventory_agent.tool
+def estimate_restock_delivery(
+    ctx: RunContext[OrderContext],
+    quantity: int,
+    deadline_date: Optional[str] = None,
+) -> Dict:
+    """Estimate supplier arrival date and compare against the customer deadline.
+
+    Wraps starter helper ``get_supplier_delivery_date(input_date_str, quantity)``.
+    """
+    as_of_date = normalize_date_str(ctx.deps.request_date)
+    if quantity <= 0:
+        return {
+            "request_date": as_of_date,
+            "quantity": int(quantity),
+            "estimated_delivery_date": as_of_date,
+            "lead_time_days": 0,
+            "deadline_date": normalize_date_str(deadline_date) if deadline_date else None,
+            "meets_deadline": True,
+        }
+    estimated = get_supplier_delivery_date(as_of_date, int(quantity))
+    lead_days = (
+        datetime.strptime(estimated, "%Y-%m-%d")
+        - datetime.strptime(as_of_date, "%Y-%m-%d")
+    ).days
+    norm_deadline = (
+        normalize_date_str(deadline_date)
+        if deadline_date
+        else (normalize_date_str(ctx.deps.deadline_date) if ctx.deps.deadline_date else None)
+    )
+    meets = True if norm_deadline is None else (estimated <= norm_deadline)
+    return {
+        "request_date": as_of_date,
+        "quantity": int(quantity),
+        "estimated_delivery_date": estimated,
+        "lead_time_days": int(lead_days),
+        "deadline_date": norm_deadline,
+        "meets_deadline": bool(meets),
+    }
+
+
+@inventory_agent.tool
+def place_restock_order(
+    ctx: RunContext[OrderContext],
+    item_name: str,
+    quantity: int,
+    deadline_date: Optional[str] = None,
+) -> Dict:
+    """Verify deadline and cash balance, then record a ``stock_orders`` restock.
+
+    Wraps starter helpers ``get_cash_balance(as_of_date)``,
+    ``get_supplier_delivery_date(input_date_str, quantity)``, and
+    ``create_transaction(item_name, "stock_orders", quantity, cost, date)``.
+    """
+    as_of_date = normalize_date_str(ctx.deps.request_date)
+    if item_name not in CATALOG_BY_NAME:
+        return {
+            "ordered": False,
+            "item_name": item_name,
+            "quantity": int(quantity),
+            "cost": 0.0,
+            "new_stock": 0,
+            "estimated_delivery_date": None,
+            "reason": "Rejected restock: item is not in paper_supplies catalog.",
+        }
+    if quantity <= 0:
+        return {
+            "ordered": False,
+            "item_name": item_name,
+            "quantity": int(quantity),
+            "cost": 0.0,
+            "new_stock": int(get_stock_level(item_name, as_of_date)["current_stock"].iloc[0]),
+            "estimated_delivery_date": None,
+            "reason": "Rejected restock: quantity must be positive.",
+        }
+    if item_name in ctx.deps.restocked_items:
+        current = int(get_stock_level(item_name, as_of_date)["current_stock"].iloc[0])
+        return {
+            "ordered": False,
+            "item_name": item_name,
+            "quantity": 0,
+            "cost": 0.0,
+            "new_stock": current,
+            "estimated_delivery_date": get_supplier_delivery_date(as_of_date, ctx.deps.restocked_items[item_name]),
+            "reason": "Skipped duplicate restock: item was already restocked in this request.",
+        }
+
+    estimated = get_supplier_delivery_date(as_of_date, int(quantity))
+    norm_deadline = (
+        normalize_date_str(deadline_date)
+        if deadline_date
+        else (normalize_date_str(ctx.deps.deadline_date) if ctx.deps.deadline_date else None)
+    )
+    if norm_deadline is not None and estimated > norm_deadline:
+        current = int(get_stock_level(item_name, as_of_date)["current_stock"].iloc[0])
+        return {
+            "ordered": False,
+            "item_name": item_name,
+            "quantity": int(quantity),
+            "cost": 0.0,
+            "new_stock": current,
+            "estimated_delivery_date": estimated,
+            "reason": f"Restock delivery ({estimated}) misses deadline ({norm_deadline}).",
+        }
+
+    unit_price = float(CATALOG_BY_NAME[item_name]["unit_price"])
+    total_cost = round(unit_price * int(quantity), 2)
+    available_cash = float(get_cash_balance(as_of_date))
+    if available_cash < total_cost:
+        current = int(get_stock_level(item_name, as_of_date)["current_stock"].iloc[0])
+        return {
+            "ordered": False,
+            "item_name": item_name,
+            "quantity": int(quantity),
+            "cost": total_cost,
+            "new_stock": current,
+            "estimated_delivery_date": estimated,
+            "reason": "Insufficient company cash balance to place restock order.",
+        }
+
+    create_transaction(item_name, "stock_orders", int(quantity), total_cost, as_of_date)
+    ctx.deps.restocked_items[item_name] = int(quantity)
+    new_stock_df = get_stock_level(item_name, as_of_date)
+    new_stock = int(new_stock_df["current_stock"].iloc[0]) if not new_stock_df.empty else 0
+    return {
+        "ordered": True,
+        "item_name": item_name,
+        "quantity": int(quantity),
+        "cost": total_cost,
+        "new_stock": new_stock,
+        "estimated_delivery_date": estimated,
+        "reason": f"Restock order placed for {int(quantity)} units arriving {estimated}.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Quoting Agent & Tools (implemented in S05)
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# 6. Sales / Fulfillment Agent & Tools (implemented in S06)
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# 7. Orchestrator Agent (implemented in S07)
+# ---------------------------------------------------------------------------
 
 
 # Run your test scenarios by writing them here. Make sure to keep track of them.
