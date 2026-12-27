@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,7 @@ class OrderContext:
     request_date: str
     deadline_date: Optional[str] = None
     customer_context: str = ""
+    requested_quantities: Dict[str, int] = field(default_factory=dict)
     restocked_items: Dict[str, int] = field(default_factory=dict)
     checked_items: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     last_quote_calculation: Optional[Dict[str, Any]] = None
@@ -42,6 +43,8 @@ class OrderContext:
 
 class ResolvedLineItem(BaseModel):
     """Inventory assessment for a single customer-requested line item."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     requested_text: str
     canonical_item_name: Optional[str] = None
@@ -60,6 +63,8 @@ class ResolvedLineItem(BaseModel):
 class InventoryAssessment(BaseModel):
     """Structured output returned by the Inventory Agent."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     request_date: str
     deadline_date: Optional[str] = None
     items: List[ResolvedLineItem]
@@ -72,12 +77,16 @@ class InventoryAssessment(BaseModel):
 class QuoteInputItem(BaseModel):
     """Single validated catalog line passed into quote calculation."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     item_name: str
     quantity: int
 
 
 class QuoteLineItem(BaseModel):
     """Itemized pricing breakdown for a single quoted catalog item."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     item_name: str
     quantity: int
@@ -88,6 +97,8 @@ class QuoteLineItem(BaseModel):
 
 class QuoteProposal(BaseModel):
     """Structured quote output returned by the Quoting Agent."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     items: List[QuoteLineItem]
     subtotal: float

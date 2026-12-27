@@ -168,6 +168,13 @@ class TestCatalogResolver(unittest.TestCase):
         board = resolve_catalog_item("Poster board", self.catalog)
         self.assertIn("substitution", board["match_note"].lower())
 
+        large_board = resolve_catalog_item('300 poster boards (24" x 36")', self.catalog)
+        self.assertEqual(large_board["item_name"], "Large poster paper (24x36 inches)")
+        self.assertIn("substitution", large_board["match_note"].lower())
+
+        straw = resolve_catalog_item("glossy paper straws", self.catalog)
+        self.assertFalse(straw["matched"])
+
         reams = resolve_catalog_item("500 reams of printer paper", self.catalog)
         self.assertTrue(reams["ambiguous_unit"])
         self.assertEqual(reams["detected_unit"], "reams")
@@ -175,6 +182,10 @@ class TestCatalogResolver(unittest.TestCase):
         packets = resolve_catalog_item("50 packets of envelopes", self.catalog)
         self.assertTrue(packets["ambiguous_unit"])
         self.assertEqual(packets["detected_unit"], "packets")
+
+        box = resolve_catalog_item("a box of A4 paper", self.catalog)
+        self.assertTrue(box["ambiguous_unit"])
+        self.assertEqual(box["detected_unit"], "box")
 
         sheets = resolve_catalog_item("200 sheets of A4 paper", self.catalog)
         self.assertFalse(sheets["ambiguous_unit"])
@@ -212,7 +223,7 @@ class TestInventoryHardening(unittest.TestCase):
         self.assertFalse(est["buffer_included"])
 
         res = place_restock_order(
-            ctx, "A4 paper", quantity=185, required_shortfall=50
+            ctx, "A4 paper", quantity=185, customer_requested_quantity=322
         )
         self.assertTrue(res["ordered"])
         self.assertEqual(res["quantity"], 50)
@@ -226,7 +237,9 @@ class TestInventoryHardening(unittest.TestCase):
                 deadline_date="2025-04-15",
             )
         )
-        placed = place_restock_order(ctx1, "Poster paper", 500, required_shortfall=500)
+        placed = place_restock_order(
+            ctx1, "Poster paper", 500, customer_requested_quantity=500
+        )
         self.assertTrue(placed["ordered"])
         self.assertEqual(placed["estimated_delivery_date"], "2025-04-05")
 
@@ -238,13 +251,13 @@ class TestInventoryHardening(unittest.TestCase):
                 deadline_date="2025-04-03",
             )
         )
-        chk = check_item_stock(ctx2, "Poster paper")
+        chk = check_item_stock(ctx2, "Poster paper", requested_quantity=500)
         self.assertEqual(chk["current_stock"], 500)
         self.assertEqual(chk["arrived_stock"], 0)
         self.assertEqual(chk["in_transit_stock"], 500)
         self.assertEqual(chk["available_by_deadline"], 0)
 
-        # Same Apr 2 request with Apr 5 deadline: arrives on time -> available!
+        # Same Apr 2 request with Apr 5 deadline: arrives on time -> available on Apr 5!
         ctx3 = DummyCtx(
             OrderContext(
                 backend=self.backend,
@@ -252,8 +265,124 @@ class TestInventoryHardening(unittest.TestCase):
                 deadline_date="2025-04-05",
             )
         )
-        chk3 = check_item_stock(ctx3, "Poster paper")
+        chk3 = check_item_stock(ctx3, "Poster paper", requested_quantity=500)
         self.assertEqual(chk3["available_by_deadline"], 500)
+        self.assertEqual(chk3["earliest_fulfillment_date"], "2025-04-05")
+
+    def test_sold_in_transit_stock_cannot_be_double_sold(self):
+        # 1. Apr 1: order 500 Poster paper (arrives Apr 5)
+        ctx1 = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+            )
+        )
+        self.assertTrue(
+            place_restock_order(
+                ctx1, "Poster paper", 500, customer_requested_quantity=500
+            )["ordered"]
+        )
+        # 2. Apr 1: sell all 500 units to first customer
+        self.backend.create_transaction("Poster paper", "sales", 500, 125.0, "2025-04-01")
+        # 3. Apr 2: second customer asks for delivery by Apr 5 -> MUST be 0 available!
+        ctx2 = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-02",
+                deadline_date="2025-04-05",
+            )
+        )
+        chk = check_item_stock(ctx2, "Poster paper", requested_quantity=500)
+        self.assertEqual(chk["current_stock"], 0)
+        self.assertEqual(chk["in_transit_stock"], 500)
+        self.assertEqual(chk["available_by_deadline"], 0)
+        self.assertIsNone(chk["earliest_fulfillment_date"])
+
+    def test_partial_on_hand_earliest_fulfillment_date(self):
+        # Sell 72 A4 sheets so 200 remain on hand, then order 500 arriving Apr 5.
+        self.backend.create_transaction("A4 paper", "sales", 72, 3.6, "2025-04-01")
+        ctx_ord = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-10",
+            )
+        )
+        self.assertTrue(
+            place_restock_order(
+                ctx_ord, "A4 paper", 500, customer_requested_quantity=700
+            )["ordered"]
+        )
+        ctx_chk = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-02",
+                deadline_date="2025-04-10",
+            )
+        )
+        small = check_item_stock(ctx_chk, "A4 paper", requested_quantity=150)
+        self.assertEqual(small["earliest_fulfillment_date"], "2025-04-02")
+        big = check_item_stock(ctx_chk, "A4 paper", requested_quantity=300)
+        self.assertEqual(big["earliest_fulfillment_date"], "2025-04-05")
+
+    def test_authoritative_requested_quantities_block_gaming(self):
+        # 1. Under-ordering 1 unit to cheat same-day lead time when 500 are needed.
+        ctx1 = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-01",
+            )
+        )
+        under = place_restock_order(
+            ctx1, "Poster paper", 1, customer_requested_quantity=500
+        )
+        self.assertFalse(under["ordered"])
+
+        # 2. Buying 10 Glossy paper when 587 are already available (with or without arg).
+        no_arg = place_restock_order(ctx1, "Glossy paper", 10)
+        self.assertFalse(no_arg["ordered"])
+        with_arg = place_restock_order(
+            ctx1, "Glossy paper", 10, customer_requested_quantity=100
+        )
+        self.assertFalse(with_arg["ordered"])
+
+        # 3. Context requested_quantities overrides smaller model argument.
+        ctx_auth = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                requested_quantities={"Poster paper": 500},
+            )
+        )
+        gamed = place_restock_order(
+            ctx_auth, "Poster paper", 1, customer_requested_quantity=1
+        )
+        self.assertFalse(gamed["ordered"])
+
+    def test_affordability_fallback_drops_optional_buffer(self):
+        # Drain cash down to $3.00 via a dummy stock order on another item.
+        cash_now = self.backend.get_cash_balance("2025-04-01")
+        drain = round(cash_now - 3.00, 2)
+        self.backend.create_transaction("Table covers", "stock_orders", 1, drain, "2025-04-01")
+        self.assertAlmostEqual(self.backend.get_cash_balance("2025-04-01"), 3.00, places=2)
+
+        # A4 paper: 272 on hand, need 322 -> shortfall 50 ($2.50 affordable), buffered 185 ($9.25 not affordable).
+        ctx = DummyCtx(
+            OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+            )
+        )
+        res = place_restock_order(
+            ctx, "A4 paper", quantity=185, customer_requested_quantity=322
+        )
+        self.assertTrue(res["ordered"])
+        self.assertEqual(res["quantity"], 50)
+        self.assertAlmostEqual(res["cost"], 2.50, places=2)
 
     def test_authoritative_deadline_cannot_be_loosened(self):
         cash_before = self.backend.get_cash_balance("2025-04-01")
@@ -265,7 +394,11 @@ class TestInventoryHardening(unittest.TestCase):
             )
         )
         res = place_restock_order(
-            ctx, "Poster paper", 500, deadline_date="2025-04-15", required_shortfall=500
+            ctx,
+            "Poster paper",
+            500,
+            deadline_date="2025-04-15",
+            customer_requested_quantity=500,
         )
         self.assertFalse(res["ordered"])
         self.assertEqual(self.backend.get_cash_balance("2025-04-01"), cash_before)
@@ -312,13 +445,18 @@ class TestInventoryHardening(unittest.TestCase):
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
+                            tool_name="check_item_stock",
+                            args={"item_name": "Poster paper", "requested_quantity": 500},
+                            tool_call_id="chk1",
+                        ),
+                        ToolCallPart(
                             tool_name="place_restock_order",
-                            args={"item_name": "Poster paper", "quantity": 500, "required_shortfall": 500},
+                            args={"item_name": "Poster paper", "quantity": 500, "customer_requested_quantity": 500},
                             tool_call_id="c1",
                         ),
                         ToolCallPart(
                             tool_name="place_restock_order",
-                            args={"item_name": "Poster paper", "quantity": 500, "required_shortfall": 500},
+                            args={"item_name": "Poster paper", "quantity": 500, "customer_requested_quantity": 500},
                             tool_call_id="c2",
                         ),
                     ]
@@ -377,12 +515,12 @@ class TestInventoryHardening(unittest.TestCase):
                     parts=[
                         ToolCallPart(
                             tool_name="place_restock_order",
-                            args={"item_name": "Rolls of banner paper (36-inch width)", "quantity": 12000, "required_shortfall": 12000},
+                            args={"item_name": "Rolls of banner paper (36-inch width)", "quantity": 12000, "customer_requested_quantity": 12546},
                             tool_call_id="r1",
                         ),
                         ToolCallPart(
                             tool_name="place_restock_order",
-                            args={"item_name": "Table covers", "quantity": 20000, "required_shortfall": 20000},
+                            args={"item_name": "Table covers", "quantity": 20000, "customer_requested_quantity": 20736},
                             tool_call_id="r2",
                         ),
                     ]
@@ -410,12 +548,13 @@ class TestInventoryHardening(unittest.TestCase):
         self.assertGreaterEqual(self.backend.get_cash_balance("2025-04-01"), 0.0)
         self.assertEqual(len(ctx2.restocked_items), 1)
 
-    def test_inventory_output_validator_rejects_fabricated_sku_and_restock(self):
+    def test_inventory_output_validator_blocks_fabricated_and_split_oversell(self):
         attempts = {"n": 0}
 
         def fake_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             attempts["n"] += 1
             if attempts["n"] == 1:
+                # Fabricated restocked status with restock_ordered=False and zero tool calls
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
@@ -425,20 +564,71 @@ class TestInventoryHardening(unittest.TestCase):
                                 "deadline_date": "2025-04-15",
                                 "items": [
                                     {
-                                        "requested_text": "Fake item",
-                                        "canonical_item_name": "Fake SKU",
-                                        "quantity": 10,
-                                        "unit_price": 0.01,
+                                        "requested_text": "500 Poster paper",
+                                        "canonical_item_name": "Poster paper",
+                                        "quantity": 500,
+                                        "unit_price": 0.25,
                                         "on_hand_stock": 0,
-                                        "restock_qty": 10,
-                                        "restock_ordered": True,
-                                        "estimated_delivery_date": "2025-04-01",
+                                        "restock_qty": 0,
+                                        "restock_ordered": False,
+                                        "estimated_delivery_date": "2025-04-05",
                                         "status": "restocked",
                                         "note": "fabricated",
                                     }
                                 ],
                                 "has_fulfillable_items": True,
                                 "summary": "bad",
+                            },
+                        )
+                    ]
+                )
+            if attempts["n"] == 2:
+                # Check A4 stock (272 available), then try split oversell (250 + 250 = 500)
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="check_item_stock",
+                            args={"item_name": "A4 paper", "requested_quantity": 250},
+                            tool_call_id="chk_a4",
+                        ),
+                    ]
+                )
+            if attempts["n"] == 3:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "request_date": "2025-04-01",
+                                "deadline_date": "2025-04-15",
+                                "items": [
+                                    {
+                                        "requested_text": "250 A4 paper",
+                                        "canonical_item_name": "A4 paper",
+                                        "quantity": 250,
+                                        "unit_price": 0.05,
+                                        "on_hand_stock": 272,
+                                        "restock_qty": 0,
+                                        "restock_ordered": False,
+                                        "estimated_delivery_date": "2025-04-01",
+                                        "status": "in_stock",
+                                        "note": "line 1",
+                                    },
+                                    {
+                                        "requested_text": "250 A4 paper",
+                                        "canonical_item_name": "A4 paper",
+                                        "quantity": 250,
+                                        "unit_price": 0.05,
+                                        "on_hand_stock": 272,
+                                        "restock_qty": 0,
+                                        "restock_ordered": False,
+                                        "estimated_delivery_date": "2025-04-01",
+                                        "status": "in_stock",
+                                        "note": "line 2",
+                                    },
+                                ],
+                                "has_fulfillable_items": True,
+                                "summary": "oversell",
                             },
                         )
                     ]
@@ -452,31 +642,152 @@ class TestInventoryHardening(unittest.TestCase):
                             "deadline_date": "2025-04-15",
                             "items": [
                                 {
-                                    "requested_text": "Fake item",
-                                    "canonical_item_name": None,
-                                    "quantity": 10,
-                                    "unit_price": None,
-                                    "on_hand_stock": 0,
+                                    "requested_text": "250 A4 paper",
+                                    "canonical_item_name": "A4 paper",
+                                    "quantity": 250,
+                                    "unit_price": 0.05,
+                                    "on_hand_stock": 272,
                                     "restock_qty": 0,
                                     "restock_ordered": False,
-                                    "estimated_delivery_date": None,
-                                    "status": "unavailable",
-                                    "note": "Not carried.",
+                                    "estimated_delivery_date": "2025-04-01",
+                                    "status": "in_stock",
+                                    "note": "Valid.",
                                 }
                             ],
-                            "has_fulfillable_items": False,
-                            "summary": "Rejected.",
+                            "has_fulfillable_items": True,
+                            "summary": "Valid.",
                         },
                     )
                 ]
             )
 
         agent = create_inventory_agent(FunctionModel(fake_model))
-        ctx = OrderContext(backend=self.backend, request_date="2025-04-01")
-        out = agent.run_sync("Fake item", deps=ctx).output
-        self.assertGreaterEqual(attempts["n"], 2)
-        self.assertFalse(out.has_fulfillable_items)
-        self.assertIsNone(out.items[0].canonical_item_name)
+        ctx = OrderContext(
+            backend=self.backend, request_date="2025-04-01", deadline_date="2025-04-15"
+        )
+        out = agent.run_sync("A4 paper", deps=ctx).output
+        self.assertGreaterEqual(attempts["n"], 4)
+        self.assertEqual(len(out.items), 1)
+        self.assertEqual(out.items[0].quantity, 250)
+
+    def test_inventory_validator_blocks_unstocked_in_stock_and_early_delivery(self):
+        # 5000 Flyers marked in_stock when 0 exist must be rejected.
+        from pydantic_ai import UnexpectedModelBehavior
+
+        def fake_flyers(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(
+                getattr(p, "part_kind", None) == "tool-return"
+                for m in messages
+                for p in m.parts
+            ):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="check_item_stock",
+                            args={"item_name": "Flyers", "requested_quantity": 5000},
+                            tool_call_id="chk_fly",
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "request_date": "2025-04-01",
+                            "deadline_date": "2025-04-15",
+                            "items": [
+                                {
+                                    "requested_text": "5000 Flyers",
+                                    "canonical_item_name": "Flyers",
+                                    "quantity": 5000,
+                                    "unit_price": 0.15,
+                                    "on_hand_stock": 0,
+                                    "restock_qty": 0,
+                                    "restock_ordered": False,
+                                    "estimated_delivery_date": "2025-04-01",
+                                    "status": "in_stock",
+                                    "note": "bogus",
+                                }
+                            ],
+                            "has_fulfillable_items": True,
+                            "summary": "bogus",
+                        },
+                    )
+                ]
+            )
+
+        agent = create_inventory_agent(FunctionModel(fake_flyers))
+        ctx = OrderContext(
+            backend=self.backend, request_date="2025-04-01", deadline_date="2025-04-15"
+        )
+        with self.assertRaises(UnexpectedModelBehavior):
+            agent.run_sync("5000 Flyers", deps=ctx)
+
+    def test_inventory_validator_blocks_too_early_delivery_date(self):
+        from pydantic_ai import UnexpectedModelBehavior
+
+        # Restock 500 Poster paper on Apr 1 (arrives Apr 5), then try promising Apr 2.
+        setup_ctx = DummyCtx(
+            OrderContext(
+                backend=self.backend, request_date="2025-04-01", deadline_date="2025-04-15"
+            )
+        )
+        self.assertTrue(
+            place_restock_order(
+                setup_ctx, "Poster paper", 500, customer_requested_quantity=500
+            )["ordered"]
+        )
+
+        def fake_early(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(
+                getattr(p, "part_kind", None) == "tool-return"
+                for m in messages
+                for p in m.parts
+            ):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="check_item_stock",
+                            args={"item_name": "Poster paper", "requested_quantity": 500},
+                            tool_call_id="chk_p",
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "request_date": "2025-04-02",
+                            "deadline_date": "2025-04-10",
+                            "items": [
+                                {
+                                    "requested_text": "500 Poster paper",
+                                    "canonical_item_name": "Poster paper",
+                                    "quantity": 500,
+                                    "unit_price": 0.25,
+                                    "on_hand_stock": 500,
+                                    "restock_qty": 0,
+                                    "restock_ordered": False,
+                                    "estimated_delivery_date": "2025-04-02",
+                                    "status": "in_stock",
+                                    "note": "too early",
+                                }
+                            ],
+                            "has_fulfillable_items": True,
+                            "summary": "too early",
+                        },
+                    )
+                ]
+            )
+
+        agent = create_inventory_agent(FunctionModel(fake_early))
+        ctx = OrderContext(
+            backend=self.backend, request_date="2025-04-02", deadline_date="2025-04-10"
+        )
+        with self.assertRaises(UnexpectedModelBehavior):
+            agent.run_sync("500 Poster paper", deps=ctx)
 
 
 class TestQuotingHardening(unittest.TestCase):
@@ -633,6 +944,28 @@ class TestQuotingHardening(unittest.TestCase):
         out: QuoteProposal = agent.run_sync("100 A4 paper", deps=ctx).output
         self.assertGreaterEqual(attempts["n"], 3)
         self.assertEqual(out.final_total, 5.0)
+
+    def test_quote_schema_rejects_non_finite_numbers(self):
+        from pydantic import ValidationError
+
+        with self.assertRaises(ValidationError):
+            QuoteProposal(
+                items=[],
+                subtotal=0.0,
+                discount_pct=0.0,
+                discount_amount=0.0,
+                final_total=float("nan"),
+                discount_rationale="bad",
+            )
+        with self.assertRaises(ValidationError):
+            QuoteProposal(
+                items=[],
+                subtotal=0.0,
+                discount_pct=0.0,
+                discount_amount=0.0,
+                final_total=float("inf"),
+                discount_rationale="bad",
+            )
 
 
 if __name__ == "__main__":

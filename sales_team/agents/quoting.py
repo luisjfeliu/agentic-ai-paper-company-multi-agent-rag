@@ -1,5 +1,6 @@
 """Quoting Agent and tools for quote history lookup and deterministic pricing."""
 
+import math
 import re
 from typing import Any, Dict, List, Tuple
 
@@ -337,6 +338,17 @@ def validate_quote_output(
             "You must call calculate_itemized_quote before returning a QuoteProposal."
         )
 
+    if not all(
+        math.isfinite(v)
+        for v in (
+            output.subtotal,
+            output.discount_pct,
+            output.discount_amount,
+            output.final_total,
+        )
+    ):
+        raise ModelRetry("Quote totals must be finite numbers.")
+
     if (
         abs(output.subtotal - calc["subtotal"]) > 1e-6
         or abs(output.discount_pct - calc["discount_pct"]) > 1e-6
@@ -379,6 +391,7 @@ def create_quoting_agent(
         model,
         deps_type=OrderContext,
         output_type=QuoteProposal,
+        retries=3,
         system_prompt=QUOTING_SYSTEM_PROMPT,
     )
     agent.tool(find_historical_quotes)

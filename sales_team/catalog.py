@@ -15,11 +15,13 @@ NON_CATALOG_KEYWORDS: Tuple[str, ...] = (
     "vinyl",
     "frame",
     "magazine",
+    "straw",
 )
 
 # Packaging units that cannot be silently equated 1:1 with individual sheets/items.
 AMBIGUOUS_UNIT_PATTERN = re.compile(
-    r"\b(reams?|packets?|packs?|boxes?|cases?|cartons?)\b", re.IGNORECASE
+    r"\b(ream(?:s)?|packet(?:s)?|pack(?:s)?|box(?:es)?|case(?:s)?|carton(?:s)?)\b",
+    re.IGNORECASE,
 )
 
 # Ordered alias rules mapping customer phrasing to exact paper_supplies names.
@@ -261,9 +263,12 @@ def resolve_catalog_item(
                 notes.append(
                     "Note: exact recycled cardstock SKU is unavailable; matched standard Cardstock."
                 )
-            if target_name == "Poster paper" and "poster board" in lower:
+            if (
+                target_name in {"Poster paper", "Large poster paper (24x36 inches)"}
+                and "poster board" in lower
+            ):
                 notes.append(
-                    "Note: material substitution — rigid poster board is not carried; matched Poster paper."
+                    f"Note: material substitution — rigid poster board is not carried; matched {target_name}."
                 )
             if target_name == "Cardstock" and any(
                 f in lower for f in ("glossy", "matte")

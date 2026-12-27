@@ -1,6 +1,7 @@
 """Inventory Agent and tools for catalog lookup, stock checks, and restocking."""
 
 from datetime import datetime
+import math
 import threading
 from typing import Any, Dict, List, Optional
 
@@ -31,16 +32,18 @@ Follow this exact workflow for every request:
    Record `canonical_item_name=None`, `status="unavailable"`, `restock_ordered=False`,
    and copy the reason into `note`.
 3. For each item where `matched` is True:
-   - If `ambiguous_unit` is True (e.g., "reams", "packets", "boxes"), flag it with
-     `status="ambiguous_unit"`, explain the unit clarification needed in `note`,
+   - If `ambiguous_unit` is True (e.g., "reams", "packets", "boxes", "box"), flag it
+     with `status="ambiguous_unit"`, explain the unit clarification needed in `note`,
      and do NOT place a restock order for an ambiguous unit quantity.
-   - Otherwise, call `check_item_stock` with the exact `item_name` from the catalog.
+   - Otherwise, call `check_item_stock(item_name=..., requested_quantity=<total_qty>)`
+     with the exact catalog `item_name` and total requested quantity.
      Use `available_by_deadline` (not raw `current_stock` alone!) to verify whether
      existing arrived stock plus incoming restocks arriving on or before the
      deadline can cover the requested quantity.
    - If `available_by_deadline >= requested_quantity`:
      mark `status="in_stock"`, `restock_qty=0`, `restock_ordered=False`, and set
-     `estimated_delivery_date` to `available_from_date` (usually `request_date`).
+     `estimated_delivery_date` to `earliest_fulfillment_date` (which may be later
+     than `request_date` if part of the quantity relies on an incoming delivery).
      If `below_min_stock` is True, you may optionally call `place_restock_order`
      with `is_replenishment=True` to replenish low stock independently of the
      customer deadline.
@@ -51,7 +54,7 @@ Follow this exact workflow for every request:
      still meets the deadline (`recommended_order_quantity`).
      - If `meets_deadline` is True:
        call `place_restock_order(item_name=..., quantity=recommended_order_quantity,
-       required_shortfall=shortfall)`.
+       customer_requested_quantity=<total_qty>)`.
        If `ordered` is True, mark `status="restocked"`, `restock_ordered=True`,
        `restock_qty=<actual quantity ordered>`, and record `estimated_delivery_date`.
        If `ordered` is False (e.g., insufficient cash), mark `status="unavailable"`
@@ -60,8 +63,9 @@ Follow this exact workflow for every request:
        do NOT call `place_restock_order`. Mark `status="deadline_missed"`,
        `restock_ordered=False`, `restock_qty=0`, and record `estimated_delivery_date`.
 4. Copy exact catalog `unit_price` values from tool output. Never invent SKUs or
-   prices, and never set `restock_ordered=True` unless `place_restock_order`
-   returned `ordered=True`.
+   prices, never claim `in_stock` or `restocked` without matching tool evidence,
+   and never set `restock_ordered=True` unless `place_restock_order` returned
+   `ordered=True` with that exact `restock_qty`.
 5. Set `has_fulfillable_items` to True only if at least one item has
    `status` in {"in_stock", "restocked"}.
 6. Never expose internal cash balances inside customer-facing wording. Always use
@@ -97,13 +101,14 @@ def get_in_transit_stock_info(
     item_name: str,
     as_of_date: str,
     deadline_date: Optional[str] = None,
+    needed_qty: int = 1,
 ) -> Dict[str, Any]:
-    """Compute arrived vs. in-transit stock using recorded ``stock_orders`` dates.
+    """Compute cumulative availability and earliest full-order delivery date.
 
     Initial seeded stock (dated ``2025-01-01``) is treated as already on hand.
-    Subsequent ``stock_orders`` have their arrival date computed via
-    ``get_supplier_delivery_date(transaction_date, units)`` so later requests
-    never promise goods before they arrive.
+    For subsequent ``stock_orders``, availability as of any date ``D`` equals
+    ``max(0, current_stock - sum(qty for orders arriving > D))`` so already-sold
+    incoming stock can never be promised to a second customer.
     """
     stock_df = backend.get_stock_level(item_name, as_of_date)
     raw_stock = stock_df["current_stock"].iloc[0] if not stock_df.empty else 0
@@ -124,7 +129,6 @@ def get_in_transit_stock_info(
     )
 
     in_transit_stock = 0
-    arriving_by_deadline = 0
     pending_deliveries: List[Dict[str, Any]] = []
 
     for _, row in orders_df.iterrows():
@@ -142,16 +146,27 @@ def get_in_transit_stock_info(
                     "arrival_date": arrival_date,
                 }
             )
-            if deadline_date is None or arrival_date <= deadline_date:
-                arriving_by_deadline += qty
 
-    arrived_stock = max(0, current_stock - in_transit_stock)
-    available_by_deadline = arrived_stock + arriving_by_deadline
+    def _available_on(date_str: str) -> int:
+        arriving_after = sum(
+            p["quantity"] for p in pending_deliveries if p["arrival_date"] > date_str
+        )
+        return max(0, current_stock - arriving_after)
 
-    if arrived_stock > 0 or not pending_deliveries:
-        available_from_date = as_of_date
-    else:
-        available_from_date = min(d["arrival_date"] for d in pending_deliveries)
+    arrived_stock = _available_on(as_of_date)
+    available_by_deadline = (
+        _available_on(deadline_date) if deadline_date is not None else max(0, current_stock)
+    )
+
+    target_qty = max(1, int(needed_qty))
+    candidate_dates = [as_of_date] + sorted(
+        {p["arrival_date"] for p in pending_deliveries}
+    )
+    earliest_fulfillment_date: Optional[str] = None
+    for cand in candidate_dates:
+        if _available_on(cand) >= target_qty:
+            earliest_fulfillment_date = cand
+            break
 
     return {
         "current_stock": current_stock,
@@ -159,7 +174,8 @@ def get_in_transit_stock_info(
         "in_transit_stock": in_transit_stock,
         "pending_deliveries": pending_deliveries,
         "available_by_deadline": available_by_deadline,
-        "available_from_date": available_from_date,
+        "earliest_fulfillment_date": earliest_fulfillment_date,
+        "available_from_date": earliest_fulfillment_date or as_of_date,
     }
 
 
@@ -191,9 +207,11 @@ def lookup_catalog_and_inventory(
 
 
 def check_item_stock(
-    ctx: RunContext[OrderContext], item_name: str
+    ctx: RunContext[OrderContext],
+    item_name: str,
+    requested_quantity: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Return exact stock, in-transit breakdown, and ``min_stock_level`` for one item.
+    """Return exact stock, cumulative availability, and earliest fulfillment date.
 
     Wraps starter helper ``get_stock_level(item_name, as_of_date)``.
     """
@@ -210,6 +228,7 @@ def check_item_stock(
             "arrived_stock": 0,
             "in_transit_stock": 0,
             "available_by_deadline": 0,
+            "earliest_fulfillment_date": None,
             "available_from_date": as_of_date,
             "pending_deliveries": [],
             "min_stock_level": 0,
@@ -217,8 +236,14 @@ def check_item_stock(
             "note": "Exact item name not found in paper_supplies catalog.",
         }
 
+    needed = ctx.deps.requested_quantities.get(item_name)
+    if needed is None and requested_quantity is not None:
+        needed = max(1, int(requested_quantity))
+    if needed is None:
+        needed = 1
+
     transit = get_in_transit_stock_info(
-        backend, item_name, as_of_date, effective_deadline
+        backend, item_name, as_of_date, effective_deadline, needed_qty=needed
     )
     min_level = get_min_stock_level(backend.db_engine, item_name)
     result = {
@@ -226,6 +251,7 @@ def check_item_stock(
         "in_catalog": True,
         "as_of_date": as_of_date,
         "deadline_date": effective_deadline,
+        "requested_quantity_checked": needed,
         **transit,
         "min_stock_level": min_level,
         "below_min_stock": bool(min_level > 0 and transit["current_stock"] < min_level),
@@ -301,10 +327,10 @@ def place_restock_order(
     item_name: str,
     quantity: int,
     deadline_date: Optional[str] = None,
-    required_shortfall: Optional[int] = None,
+    customer_requested_quantity: Optional[int] = None,
     is_replenishment: bool = False,
 ) -> Dict[str, Any]:
-    """Verify deadline, need, and cash balance, then record a ``stock_orders`` restock.
+    """Verify deadline, true shortfall, and cash balance, then record ``stock_orders``.
 
     Wraps starter helpers ``get_cash_balance(as_of_date)``,
     ``get_supplier_delivery_date(input_date_str, quantity)``,
@@ -344,9 +370,11 @@ def place_restock_order(
         }
 
     with _RESTOCK_LOCK:
-        stock_df = backend.get_stock_level(item_name, as_of_date)
-        raw_stock = stock_df["current_stock"].iloc[0] if not stock_df.empty else 0
-        current = int(raw_stock) if not pd.isna(raw_stock) else 0
+        transit = get_in_transit_stock_info(
+            backend, item_name, as_of_date, norm_deadline
+        )
+        current = transit["current_stock"]
+        available_by_deadline = transit["available_by_deadline"]
         min_level = get_min_stock_level(backend.db_engine, item_name)
 
         if item_name in ctx.deps.restocked_items:
@@ -362,6 +390,7 @@ def place_restock_order(
                 "reason": "Skipped duplicate restock: item was already restocked in this request.",
             }
 
+        true_shortfall = order_qty
         if is_replenishment:
             if min_level <= 0 or current >= min_level:
                 return {
@@ -375,47 +404,67 @@ def place_restock_order(
                 }
             target_qty = min_level - current
             order_qty = min(order_qty, target_qty * 2) if order_qty > 0 else target_qty
+            true_shortfall = target_qty
             estimated = backend.get_supplier_delivery_date(as_of_date, order_qty)
         else:
-            # Guard against unnecessary restocks when stock is already ample.
-            if required_shortfall is not None and int(required_shortfall) <= 0:
+            # Prefer authoritative context demand; fall back to tool arg if absent.
+            if item_name in ctx.deps.requested_quantities:
+                demand_qty: Optional[int] = int(ctx.deps.requested_quantities[item_name])
+            elif customer_requested_quantity is not None:
+                demand_qty = int(customer_requested_quantity)
+            else:
+                demand_qty = None
+
+            if demand_qty is not None:
+                true_shortfall = max(0, demand_qty - available_by_deadline)
+                if true_shortfall == 0:
+                    return {
+                        "ordered": False,
+                        "item_name": item_name,
+                        "quantity": 0,
+                        "cost": 0.0,
+                        "new_stock": current,
+                        "estimated_delivery_date": transit["available_from_date"],
+                        "reason": "Skipped restock: sufficient stock already available for demand.",
+                    }
+                if order_qty < true_shortfall:
+                    return {
+                        "ordered": False,
+                        "item_name": item_name,
+                        "quantity": 0,
+                        "cost": 0.0,
+                        "new_stock": current,
+                        "estimated_delivery_date": None,
+                        "reason": (
+                            f"Rejected restock: quantity ({order_qty}) is smaller than "
+                            f"required shortfall ({true_shortfall})."
+                        ),
+                    }
+                max_allowed = true_shortfall + max(0, min_level)
+                order_qty = min(order_qty, max_allowed)
+            elif available_by_deadline > 0:
                 return {
                     "ordered": False,
                     "item_name": item_name,
                     "quantity": 0,
                     "cost": 0.0,
                     "new_stock": current,
-                    "estimated_delivery_date": as_of_date,
-                    "reason": "Skipped restock: required shortfall is zero (stock covers order).",
-                }
-            if required_shortfall is None and min_level > 0 and current >= min_level + order_qty:
-                return {
-                    "ordered": False,
-                    "item_name": item_name,
-                    "quantity": 0,
-                    "cost": 0.0,
-                    "new_stock": current,
-                    "estimated_delivery_date": as_of_date,
-                    "reason": "Skipped restock: existing stock already exceeds order and minimum threshold.",
+                    "estimated_delivery_date": transit["available_from_date"],
+                    "reason": (
+                        "Rejected restock: customer_requested_quantity is required to "
+                        "verify a shortfall when stock is already available."
+                    ),
                 }
 
-            # Enforce upper bound on buffered orders when required_shortfall is given.
-            if required_shortfall is not None:
-                req_sf = int(required_shortfall)
-                max_allowed = req_sf + max(0, min_level)
-                if order_qty > max_allowed:
-                    order_qty = max_allowed
-
+            # 1. Deadline check with shortfall-only fallback
             estimated = backend.get_supplier_delivery_date(as_of_date, order_qty)
             if norm_deadline is not None and estimated > norm_deadline:
-                # Fallback: retry with required shortfall only (no buffer) if it fits the deadline.
-                if required_shortfall is not None and 0 < int(required_shortfall) < order_qty:
-                    fallback_qty = int(required_shortfall)
+                if 0 < true_shortfall < order_qty:
                     fallback_est = backend.get_supplier_delivery_date(
-                        as_of_date, fallback_qty
+                        as_of_date, true_shortfall
                     )
                     if fallback_est <= norm_deadline:
-                        order_qty = fallback_qty
+                        order_qty = true_shortfall
                         estimated = fallback_est
                     else:
                         return {
@@ -438,19 +487,44 @@ def place_restock_order(
                         "reason": f"Restock delivery ({estimated}) misses deadline ({norm_deadline}).",
                     }
 
+        # 2. Cash affordability check with shortfall-only fallback
         unit_price = float(catalog[item_name]["unit_price"])
         total_cost = round(unit_price * order_qty, 2)
         available_cash = float(backend.get_cash_balance(as_of_date))
         if available_cash < total_cost:
-            return {
-                "ordered": False,
-                "item_name": item_name,
-                "quantity": order_qty,
-                "cost": total_cost,
-                "new_stock": current,
-                "estimated_delivery_date": estimated,
-                "reason": "Insufficient company cash balance to place restock order.",
-            }
+            if 0 < true_shortfall < order_qty:
+                fallback_cost = round(unit_price * true_shortfall, 2)
+                fallback_est = backend.get_supplier_delivery_date(
+                    as_of_date, true_shortfall
+                )
+                if available_cash >= fallback_cost and (
+                    is_replenishment
+                    or norm_deadline is None
+                    or fallback_est <= norm_deadline
+                ):
+                    order_qty = true_shortfall
+                    total_cost = fallback_cost
+                    estimated = fallback_est
+                else:
+                    return {
+                        "ordered": False,
+                        "item_name": item_name,
+                        "quantity": order_qty,
+                        "cost": total_cost,
+                        "new_stock": current,
+                        "estimated_delivery_date": estimated,
+                        "reason": "Insufficient company cash balance to place restock order.",
+                    }
+            else:
+                return {
+                    "ordered": False,
+                    "item_name": item_name,
+                    "quantity": order_qty,
+                    "cost": total_cost,
+                    "new_stock": current,
+                    "estimated_delivery_date": estimated,
+                    "reason": "Insufficient company cash balance to place restock order.",
+                }
 
         backend.create_transaction(
             item_name, "stock_orders", order_qty, total_cost, as_of_date
@@ -475,8 +549,15 @@ def place_restock_order(
 def validate_inventory_output(
     ctx: RunContext[OrderContext], output: InventoryAssessment
 ) -> InventoryAssessment:
-    """Ensure ``InventoryAssessment`` matches catalog prices and real restock calls."""
-    catalog = ctx.deps.backend.catalog_by_name
+    """Validate ``InventoryAssessment`` against catalog prices, tool checks, and stock."""
+    backend = ctx.deps.backend
+    catalog = backend.catalog_by_name
+    as_of_date = _parse_date_or_retry(ctx.deps.request_date)
+    effective_deadline = _resolve_effective_deadline(ctx, None)
+
+    fulfillable_totals: Dict[str, int] = {}
+    fulfillable_dates: Dict[str, List[Optional[str]]] = {}
+
     for line in output.items:
         if line.canonical_item_name is not None:
             if line.canonical_item_name not in catalog:
@@ -485,10 +566,22 @@ def validate_inventory_output(
                     "Use an exact paper_supplies name or set canonical_item_name=None."
                 )
             expected_price = float(catalog[line.canonical_item_name]["unit_price"])
-            if line.unit_price is None or abs(line.unit_price - expected_price) > 1e-6:
+            if (
+                line.unit_price is None
+                or not math.isfinite(line.unit_price)
+                or abs(line.unit_price - expected_price) > 1e-6
+            ):
                 raise ModelRetry(
                     f"Unit price for '{line.canonical_item_name}' must be {expected_price:.2f}, "
                     f"not {line.unit_price}."
+                )
+            if (
+                line.status != "ambiguous_unit"
+                and line.canonical_item_name not in ctx.deps.checked_items
+            ):
+                raise ModelRetry(
+                    f"You must call check_item_stock for '{line.canonical_item_name}' "
+                    "before returning its inventory assessment."
                 )
         elif line.status in {"in_stock", "restocked"}:
             raise ModelRetry(
@@ -496,14 +589,62 @@ def validate_inventory_output(
                 "without a valid canonical_item_name."
             )
 
-        if line.restock_ordered:
+        if line.status == "restocked":
+            if (
+                not line.restock_ordered
+                or line.canonical_item_name not in ctx.deps.restocked_items
+                or line.restock_qty != ctx.deps.restocked_items[line.canonical_item_name]
+                or line.restock_qty <= 0
+            ):
+                raise ModelRetry(
+                    f"Line '{line.requested_text}' claims status='restocked', but "
+                    "place_restock_order was not recorded with matching restock_qty."
+                )
+        elif line.restock_ordered:
             if (
                 line.canonical_item_name is None
                 or line.canonical_item_name not in ctx.deps.restocked_items
+                or line.restock_qty != ctx.deps.restocked_items[line.canonical_item_name]
             ):
                 raise ModelRetry(
                     f"Line '{line.requested_text}' claims restock_ordered=True, "
-                    "but no restock order was placed for it via place_restock_order."
+                    "but no matching restock order was placed via place_restock_order."
+                )
+
+        if line.status in {"in_stock", "restocked"} and line.canonical_item_name:
+            name = line.canonical_item_name
+            fulfillable_totals[name] = fulfillable_totals.get(name, 0) + int(
+                line.quantity
+            )
+            fulfillable_dates.setdefault(name, []).append(line.estimated_delivery_date)
+
+    # Verify aggregated canonical quantities and delivery dates against live ledger state.
+    for item_name, total_qty in fulfillable_totals.items():
+        info = get_in_transit_stock_info(
+            backend, item_name, as_of_date, effective_deadline, needed_qty=total_qty
+        )
+        if info["available_by_deadline"] < total_qty:
+            raise ModelRetry(
+                f"Insufficient available stock for '{item_name}': requested total "
+                f"{total_qty} units, but only {info['available_by_deadline']} units "
+                "are available by the deadline."
+            )
+        earliest = info["earliest_fulfillment_date"]
+        for promised in fulfillable_dates[item_name]:
+            if not promised:
+                raise ModelRetry(
+                    f"Fulfillable line for '{item_name}' must include estimated_delivery_date."
+                )
+            promised_norm = _parse_date_or_retry(promised)
+            if earliest is not None and promised_norm < earliest:
+                raise ModelRetry(
+                    f"Promised delivery date ({promised_norm}) for '{item_name}' is earlier "
+                    f"than earliest fulfillment date ({earliest}) for {total_qty} units."
+                )
+            if effective_deadline is not None and promised_norm > effective_deadline:
+                raise ModelRetry(
+                    f"Promised delivery date ({promised_norm}) for '{item_name}' misses "
+                    f"deadline ({effective_deadline})."
                 )
 
     expected_fulfillable = any(
@@ -524,6 +665,7 @@ def create_inventory_agent(
         model,
         deps_type=OrderContext,
         output_type=InventoryAssessment,
+        retries=3,
         system_prompt=INVENTORY_SYSTEM_PROMPT,
     )
     agent.tool(lookup_catalog_and_inventory)
