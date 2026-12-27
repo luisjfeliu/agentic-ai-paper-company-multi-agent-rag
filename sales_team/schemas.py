@@ -147,6 +147,7 @@ class OrderContext:
     ambiguous_unit_labels: Dict[str, str] = field(default_factory=dict)
     substitution_approval_items: Optional[Dict[str, int]] = None
     substitution_reasons: Dict[str, str] = field(default_factory=dict)
+    approved_substitutes: Optional[set[str]] = None
     approved_quote_quantities: Optional[Dict[str, int]] = None
     approved_sale_lines: Optional[Dict[str, Dict[str, Any]]] = None
     inventory_assessment: Optional[InventoryAssessment] = None
@@ -155,6 +156,7 @@ class OrderContext:
     non_catalog_requests: List[Dict[str, Any]] = field(default_factory=list)
     pending_verification: bool = False
     service_error: bool = False
+    progress_callback: Optional[Callable[[str, str, str], None]] = None
     restocked_items: Dict[str, int] = field(default_factory=dict)
     restock_receipts: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     checked_items: Dict[str, Dict[str, Any]] = field(default_factory=dict)

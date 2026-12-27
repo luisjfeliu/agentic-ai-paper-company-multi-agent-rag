@@ -8,6 +8,7 @@ from sales_team.agents import (
     create_sales_fulfillment_agent,
     handle_customer_request,
 )
+from sales_team.animation import TerminalProgressAnimator
 from sales_team.agents.sales import (
     UnresolvedSaleError,
     build_receipt_from_context,
@@ -48,6 +49,7 @@ __all__ = [
     "QuoteProposal",
     "RequestedOrderLine",
     "ResolvedLineItem",
+    "TerminalProgressAnimator",
     "UnresolvedSaleError",
     "build_customer_response_from_context",
     "build_model",

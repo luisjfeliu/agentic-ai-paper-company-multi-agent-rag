@@ -4537,5 +4537,144 @@ class TestOrchestratorPipeline(unittest.TestCase):
         self.assertEqual(sale_incl["confirmed_delivery_date"], "2025-04-05")
 
 
+class TestTerminalAnimation(unittest.TestCase):
+    def setUp(self):
+        self.backend, self.db_path = _make_isolated_backend()
+
+    def tearDown(self):
+        self.backend.db_engine.dispose()
+        if os.path.exists(self.db_path):
+            os.remove(self.db_path)
+
+    def test_animation_non_tty_and_tty_modes_and_privacy(self):
+        import io
+        from sales_team import TerminalProgressAnimator
+
+        # Non-TTY piped mode: zero ANSI escape codes.
+        buf = io.StringIO()
+        with TerminalProgressAnimator(enabled=True, stream=buf, force_tty=False) as anim:
+            anim.emit("intake", "done", "Request date 2025-04-01")
+            anim.emit("inventory", "started", "Checking 1 line(s)")
+            anim.emit("inventory", "done", "1 item ready")
+            anim.emit("quoting", "skipped", "No fulfillable items")
+            anim.emit("complete", "done", "Order declined")
+        plain = buf.getvalue()
+        self.assertNotIn("\x1b", plain)
+        self.assertIn("[OK] Request Received", plain)
+        self.assertIn("[...] Checking Inventory", plain)
+        self.assertIn("[OK] Checking Inventory", plain)
+        self.assertIn("[SKIP] Preparing Quote", plain)
+        self.assertIn("[OK] Complete", plain)
+
+        # TTY mode: emits ANSI clearing sequences and checkmarks, cleans up on exit.
+        tbuf = io.StringIO()
+        with TerminalProgressAnimator(enabled=True, stream=tbuf, force_tty=True, spin_interval=0.02) as anim:
+            anim.emit("inventory", "started", "Checking")
+            import time
+            time.sleep(0.05)
+            anim.emit("inventory", "done", "Ready")
+        tty_out = tbuf.getvalue()
+        self.assertIn("\x1b", tty_out)
+        self.assertIn("✓ Checking Inventory", tty_out)
+
+        # Disabled mode writes nothing.
+        dbuf = io.StringIO()
+        with TerminalProgressAnimator(enabled=False, stream=dbuf, force_tty=False) as anim:
+            anim.emit("intake", "done", "Ignored")
+        self.assertEqual(dbuf.getvalue(), "")
+
+        # Real orchestrator stage emission & privacy guard scrubbing internal terms/PII.
+        def inv_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "request_date": "2025-04-01",
+                            "deadline_date": "2025-04-15",
+                            "items": [
+                                {
+                                    "requested_text": "200 balloons",
+                                    "canonical_item_name": None,
+                                    "quantity": 200,
+                                    "unit_price": None,
+                                    "on_hand_stock": 0,
+                                    "restock_qty": 0,
+                                    "restock_ordered": False,
+                                    "estimated_delivery_date": None,
+                                    "status": "unavailable",
+                                    "note": "Not carried.",
+                                }
+                            ],
+                            "has_fulfillable_items": False,
+                            "summary": "Unavailable.",
+                        },
+                    )
+                ]
+            )
+
+        def orch_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "delegate_inventory_check" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_inventory_check",
+                            args={
+                                "requested_lines": [{"requested_text": "200 balloons", "quantity": 200}],
+                                "deadline_date": "2025-04-15",
+                            },
+                            tool_call_id="di_1",
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart("Unable to fulfill: balloons are not carried.")])
+
+        orch = create_orchestrator_agent(
+            FunctionModel(orch_model),
+            create_inventory_agent(FunctionModel(inv_model)),
+            create_quoting_agent(FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("unused")]))),
+            create_sales_fulfillment_agent(FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("unused")]))),
+        )
+        ebuf = io.StringIO()
+        with TerminalProgressAnimator(enabled=True, stream=ebuf, force_tty=False) as anim:
+            handle_customer_request(
+                backend=self.backend,
+                orchestrator_agent=orch,
+                request_text="200 balloons by April 15, 2025. (Date of request: 2025-04-01)",
+                progress_callback=anim.emit,
+            )
+        stage_names = [s for s, _, _ in anim.events]
+        self.assertEqual(stage_names[0], "intake")
+        self.assertIn("inventory", stage_names)
+        self.assertIn("quoting", stage_names)
+        self.assertIn("sales", stage_names)
+        self.assertEqual(stage_names[-1], "complete")
+        out_text = ebuf.getvalue().lower()
+        self.assertNotIn("\x1b", out_text)
+        self.assertNotIn("cash balance", out_text)
+        self.assertNotIn("traceback", out_text)
+
+        # Verify _emit_progress scrubs internal financial terms and PII.
+        from sales_team.agents.orchestrator import _emit_progress
+
+        sbuf = io.StringIO()
+        with TerminalProgressAnimator(enabled=True, stream=sbuf, force_tty=False) as sanim:
+            sctx = OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                progress_callback=sanim.emit,
+            )
+            _emit_progress(sctx, "sales", "done", "cash balance $45,059.70 jane@example.com")
+        self.assertNotIn("cash balance", sbuf.getvalue().lower())
+        self.assertNotIn("45,059.70", sbuf.getvalue())
+        self.assertNotIn("jane@example.com", sbuf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

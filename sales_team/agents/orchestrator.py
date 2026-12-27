@@ -2,7 +2,7 @@
 
 from datetime import datetime
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from pydantic_ai import Agent, ModelRetry, RunContext, UnexpectedModelBehavior
 from pydantic_ai.models.openai import OpenAIChatModel
@@ -181,6 +181,23 @@ def _find_unsafe_token(text: str, ctx: OrderContext) -> Optional[str]:
                 if token in text:
                     return "internal financial figure"
     return None
+
+
+def _emit_progress(
+    ctx: OrderContext, stage: str, status: str, message: str = ""
+) -> None:
+    """Emit a customer-safe stage event to ``ctx.progress_callback`` if configured."""
+    cb = ctx.progress_callback
+    if cb is None:
+        return
+    clean = re.sub(r"\s+", " ", str(message or "")).strip()
+    if clean and not _is_text_customer_safe(clean, ctx):
+        clean = "Processing update"
+    try:
+        cb(stage, status, clean)
+    except Exception:
+        # Never allow a UI/animation callback error to abort order handling.
+        pass
 
 
 def _is_text_customer_safe(text: str, ctx: OrderContext) -> bool:
@@ -671,7 +688,11 @@ def create_orchestrator_agent(
                     )
                     if match.get("detected_unit"):
                         ambig_labels[canon] = str(match["detected_unit"])
-                elif match.get("substitution_required"):
+                elif match.get("substitution_required") and not (
+                    ctx.deps.approved_substitutes
+                    and canon.lower()
+                    in {s.strip().lower() for s in ctx.deps.approved_substitutes}
+                ):
                     sub_quantities[canon] = sub_quantities.get(canon, 0) + int(
                         line.quantity
                     )
@@ -714,12 +735,24 @@ def create_orchestrator_agent(
             "Assess every requested line accurately."
         )
 
+        _emit_progress(
+            ctx.deps,
+            "inventory",
+            "started",
+            f"Checking {len(requested_lines)} requested line(s)",
+        )
         try:
             assessment: InventoryAssessment = (
                 await inventory_agent.run(inv_prompt, deps=ctx.deps)
             ).output
         except Exception:
             ctx.deps.service_error = True
+            _emit_progress(
+                ctx.deps,
+                "inventory",
+                "error",
+                "Inventory check interrupted",
+            )
             raise
 
         ctx.deps.inventory_assessment = assessment
@@ -732,6 +765,16 @@ def create_orchestrator_agent(
                     + int(item.quantity)
                 )
         ctx.deps.approved_quote_quantities = approved_quote
+        _emit_progress(
+            ctx.deps,
+            "inventory",
+            "done",
+            (
+                f"{len(approved_quote)} catalog item(s) ready to quote"
+                if approved_quote
+                else "No fulfillable items available"
+            ),
+        )
 
         return {
             "has_fulfillable_items": assessment.has_fulfillable_items,
@@ -751,6 +794,7 @@ def create_orchestrator_agent(
             )
         approved_quote = ctx.deps.approved_quote_quantities or {}
         if not approved_quote:
+            _emit_progress(ctx.deps, "quoting", "skipped", "No fulfillable items")
             return {
                 "quoted": False,
                 "reason": (
@@ -769,12 +813,21 @@ def create_orchestrator_agent(
             f"Approved Fulfillable Quantities (exact canonical names): {approved_quote}\n"
             "Check historical quotes and compute the exact itemized quote."
         )
+        _emit_progress(
+            ctx.deps,
+            "quoting",
+            "started",
+            f"Pricing {len(approved_quote)} item(s)",
+        )
         try:
             quote: QuoteProposal = (
                 await quoting_agent.run(quo_prompt, deps=ctx.deps)
             ).output
         except Exception:
             ctx.deps.service_error = True
+            _emit_progress(
+                ctx.deps, "quoting", "error", "Quote preparation interrupted"
+            )
             raise
 
         ctx.deps.quote_proposal = quote
@@ -785,6 +838,12 @@ def create_orchestrator_agent(
             }
             for item in quote.items
         }
+        _emit_progress(
+            ctx.deps,
+            "quoting",
+            "done",
+            f"Quote ready (${quote.final_total:.2f})",
+        )
         return {"quoted": True, "quote": quote.model_dump()}
 
     @agent.tool(sequential=True)
@@ -796,6 +855,7 @@ def create_orchestrator_agent(
             )
         approved_quote = ctx.deps.approved_quote_quantities or {}
         if not approved_quote:
+            _emit_progress(ctx.deps, "sales", "skipped", "No fulfillable items")
             return {
                 "fulfilled": False,
                 "pending_verification": False,
@@ -832,12 +892,21 @@ def create_orchestrator_agent(
             "Call review_financial_health first, then finalize every approved line "
             "and return a truthful FulfillmentReceipt."
         )
+        _emit_progress(
+            ctx.deps,
+            "sales",
+            "started",
+            f"Verifying and finalizing {len(approved_quote)} item(s)",
+        )
         try:
             receipt: FulfillmentReceipt = (
                 await sales_fulfillment_agent.run(sal_prompt, deps=ctx.deps)
             ).output
         except UnresolvedSaleError:
             ctx.deps.pending_verification = True
+            _emit_progress(
+                ctx.deps, "sales", "pending", "Order pending verification"
+            )
             return {
                 "fulfilled": False,
                 "pending_verification": True,
@@ -854,6 +923,9 @@ def create_orchestrator_agent(
                 receipt = build_receipt_from_context(ctx.deps)
             except UnresolvedSaleError:
                 ctx.deps.pending_verification = True
+                _emit_progress(
+                    ctx.deps, "sales", "pending", "Order pending verification"
+                )
                 return {
                     "fulfilled": False,
                     "pending_verification": True,
@@ -866,6 +938,12 @@ def create_orchestrator_agent(
             if ctx.deps.committed_sales:
                 ctx.deps.service_error = True
                 ctx.deps.fulfillment_receipt = receipt
+                _emit_progress(
+                    ctx.deps,
+                    "sales",
+                    "done",
+                    f"Reconciled order (${receipt.total_charged:.2f})",
+                )
                 return {
                     "fulfilled": True,
                     "pending_verification": False,
@@ -877,6 +955,9 @@ def create_orchestrator_agent(
                     ),
                 }
             ctx.deps.service_error = True
+            _emit_progress(
+                ctx.deps, "sales", "error", "Order finalization interrupted"
+            )
             return {
                 "fulfilled": False,
                 "pending_verification": False,
@@ -889,6 +970,16 @@ def create_orchestrator_agent(
             }
 
         ctx.deps.fulfillment_receipt = receipt
+        _emit_progress(
+            ctx.deps,
+            "sales",
+            "done",
+            (
+                f"Order finalized (${receipt.total_charged:.2f})"
+                if receipt.status != "rejected"
+                else "No sales committed"
+            ),
+        )
         return {
             "fulfilled": receipt.status != "rejected",
             "pending_verification": False,
@@ -906,6 +997,8 @@ def handle_customer_request(
     request_date: Optional[str] = None,
     deadline_date: Optional[str] = None,
     customer_context: str = "",
+    progress_callback: Optional[Callable[[str, str, str], None]] = None,
+    approved_substitutes: Optional[set[str]] = None,
 ) -> str:
     """Process one customer inquiry end-to-end and return a deterministic safe response."""
     raw_req_date = request_date or extract_request_date(request_text)
@@ -923,7 +1016,12 @@ def handle_customer_request(
         request_date=norm_req_date,
         deadline_date=norm_deadline,
         customer_context=customer_context,
+        approved_substitutes=(
+            set(approved_substitutes) if approved_substitutes is not None else None
+        ),
+        progress_callback=progress_callback,
     )
+    _emit_progress(ctx, "intake", "done", f"Request date {norm_req_date}")
     prompt = (
         f"Request Date: {norm_req_date}\n"
         f"Extracted Delivery Deadline: {norm_deadline or 'None specified'}\n"
@@ -934,7 +1032,6 @@ def handle_customer_request(
         orchestrator_agent.run_sync(prompt, deps=ctx)
     except UnresolvedSaleError:
         ctx.pending_verification = True
-        return build_customer_response_from_context(ctx)
     except UnexpectedModelBehavior:
         if ctx.inventory_assessment is None or (
             bool(ctx.approved_quote_quantities)
@@ -944,10 +1041,24 @@ def handle_customer_request(
             and not ctx.uncertain_sales
         ):
             ctx.service_error = True
-        return build_customer_response_from_context(ctx)
     except Exception:
         ctx.service_error = True
-        return build_customer_response_from_context(ctx)
 
     # Always derive factual customer output deterministically from validated state.
-    return build_customer_response_from_context(ctx)
+    response = build_customer_response_from_context(ctx)
+    if ctx.inventory_assessment is not None and not (ctx.approved_quote_quantities or {}):
+        # Emit explicit skips when orchestrator bypassed quoting/sales cleanly.
+        if ctx.quote_proposal is None:
+            _emit_progress(ctx, "quoting", "skipped", "No fulfillable items")
+        if ctx.fulfillment_receipt is None:
+            _emit_progress(ctx, "sales", "skipped", "No fulfillable items")
+
+    if ctx.pending_verification:
+        _emit_progress(ctx, "complete", "pending", "Pending verification")
+    elif ctx.service_error and not ctx.committed_sales:
+        _emit_progress(ctx, "complete", "error", "Service unavailable")
+    elif ctx.fulfillment_receipt is not None and ctx.fulfillment_receipt.status != "rejected":
+        _emit_progress(ctx, "complete", "done", "Response ready")
+    else:
+        _emit_progress(ctx, "complete", "done", "Order declined")
+    return response
