@@ -17,7 +17,12 @@ from sales_team.agents.inventory import (
     get_in_transit_stock_info,
 )
 from sales_team.catalog import find_canonical_name
-from sales_team.schemas import FulfillmentLineResult, FulfillmentReceipt, OrderContext
+from sales_team.schemas import (
+    FulfillmentLineResult,
+    FulfillmentReceipt,
+    OrderContext,
+    PaperCompanyBackend,
+)
 
 # Serialize sale verification and DB commit operations across concurrent calls.
 _SALES_LOCK = threading.Lock()
@@ -80,6 +85,26 @@ Follow this exact workflow for every request:
 """.strip()
 
 
+def compute_full_inventory_value(
+    backend: PaperCompanyBackend,
+    as_of_date: str,
+    seeded_names: Optional[set[str]] = None,
+) -> tuple[float, float]:
+    """Return ``(full_inventory_value, unseeded_inventory_value)`` across all 46 SKUs."""
+    catalog = backend.catalog_by_name
+    all_stock = backend.get_all_inventory(as_of_date)
+    seeded = seeded_names or set()
+    full_val = 0.0
+    unseeded_val = 0.0
+    for name, qty in all_stock.items():
+        if name in catalog and qty > 0:
+            val = float(qty) * float(catalog[name]["unit_price"])
+            full_val += val
+            if name not in seeded:
+                unseeded_val += val
+    return round(full_val, 2), round(unseeded_val, 2)
+
+
 def review_financial_health(ctx: RunContext[OrderContext]) -> Dict[str, Any]:
     """Run an internal cash and full-catalog inventory health check (never customer-facing).
 
@@ -97,23 +122,12 @@ def review_financial_health(ctx: RunContext[OrderContext]) -> Dict[str, Any]:
     starter_report = backend.generate_financial_report(as_of_date)
 
     # Supplement starter inventory_value across all 46 catalog SKUs using transactions.
-    catalog = backend.catalog_by_name
-    all_stock = backend.get_all_inventory(as_of_date)
     seeded_names = {
         row["item_name"] for row in starter_report.get("inventory_summary", [])
     }
-
-    full_inventory_value = 0.0
-    unseeded_inventory_value = 0.0
-    for name, qty in all_stock.items():
-        if name in catalog and qty > 0:
-            val = float(qty) * float(catalog[name]["unit_price"])
-            full_inventory_value += val
-            if name not in seeded_names:
-                unseeded_inventory_value += val
-
-    full_inventory_value = round(full_inventory_value, 2)
-    unseeded_inventory_value = round(unseeded_inventory_value, 2)
+    full_inventory_value, unseeded_inventory_value = compute_full_inventory_value(
+        backend, as_of_date, seeded_names=seeded_names
+    )
     full_total_assets = round(cash_balance + full_inventory_value, 2)
 
     # Exclude the item_name=None $50,000 initial cash seed dummy sale.

@@ -8,7 +8,11 @@ from sales_team.agents import (
     create_sales_fulfillment_agent,
     handle_customer_request,
 )
-from sales_team.agents.sales import UnresolvedSaleError, build_receipt_from_context
+from sales_team.agents.sales import (
+    UnresolvedSaleError,
+    build_receipt_from_context,
+    compute_full_inventory_value,
+)
 from sales_team.catalog import (
     extract_deadline_date,
     extract_request_date,
@@ -48,6 +52,7 @@ __all__ = [
     "build_customer_response_from_context",
     "build_model",
     "build_receipt_from_context",
+    "compute_full_inventory_value",
     "create_inventory_agent",
     "create_orchestrator_agent",
     "create_quoting_agent",

@@ -595,6 +595,7 @@ def search_quote_history(search_terms: List[str], limit: int = 5) -> List[Dict]:
 from sales_team import (
     PaperCompanyBackend,
     build_model,
+    compute_full_inventory_value,
     create_inventory_agent,
     create_orchestrator_agent,
     create_quoting_agent,
@@ -701,11 +702,11 @@ def run_test_scenarios():
         print(f"FATAL: Error loading test data: {e}")
         return
 
-    # Get initial state
+    # Get initial state (full 46-SKU catalog valuation for evaluation reporting)
     initial_date = quote_requests_sample["request_date"].min().strftime("%Y-%m-%d")
     report = generate_financial_report(initial_date)
     current_cash = report["cash_balance"]
-    current_inventory = report["inventory_value"]
+    current_inventory, _ = compute_full_inventory_value(backend, initial_date)
 
     ############
     ############
@@ -749,10 +750,10 @@ def run_test_scenarios():
             customer_context=customer_context,
         )
 
-        # Update state
+        # Update state (full 46-SKU catalog valuation)
         report = generate_financial_report(request_date)
         current_cash = report["cash_balance"]
-        current_inventory = report["inventory_value"]
+        current_inventory, _ = compute_full_inventory_value(backend, request_date)
 
         print(f"Response: {response}")
         print(f"Updated Cash: ${current_cash:.2f}")
@@ -773,9 +774,10 @@ def run_test_scenarios():
     # Final report
     final_date = quote_requests_sample["request_date"].max().strftime("%Y-%m-%d")
     final_report = generate_financial_report(final_date)
+    final_inventory, _ = compute_full_inventory_value(backend, final_date)
     print("\n===== FINAL FINANCIAL REPORT =====")
     print(f"Final Cash: ${final_report['cash_balance']:.2f}")
-    print(f"Final Inventory: ${final_report['inventory_value']:.2f}")
+    print(f"Final Inventory: ${final_inventory:.2f}")
 
     # Save results
     pd.DataFrame(results).to_csv("test_results.csv", index=False)

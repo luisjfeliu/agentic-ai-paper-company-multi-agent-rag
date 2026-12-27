@@ -144,7 +144,9 @@ class OrderContext:
     inventory_assessment: Optional[InventoryAssessment] = None
     quote_proposal: Optional[QuoteProposal] = None
     fulfillment_receipt: Optional[FulfillmentReceipt] = None
+    non_catalog_requests: List[Dict[str, Any]] = field(default_factory=list)
     pending_verification: bool = False
+    service_error: bool = False
     restocked_items: Dict[str, int] = field(default_factory=dict)
     restock_receipts: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     checked_items: Dict[str, Dict[str, Any]] = field(default_factory=dict)
