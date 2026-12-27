@@ -380,6 +380,16 @@ def validate_quote_output(
                 "verbatim from calculate_itemized_quote."
             )
 
+    if ctx.deps.approved_quote_quantities:
+        quoted_map = {item.item_name: int(item.quantity) for item in output.items}
+        if quoted_map != {
+            k: int(v) for k, v in ctx.deps.approved_quote_quantities.items()
+        }:
+            raise ModelRetry(
+                "Quoted items and quantities must match approved fulfillment quantities: "
+                f"{dict(ctx.deps.approved_quote_quantities)}."
+            )
+
     return output
 
 

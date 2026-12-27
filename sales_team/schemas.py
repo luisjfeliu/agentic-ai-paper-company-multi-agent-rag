@@ -35,7 +35,9 @@ class OrderContext:
     deadline_date: Optional[str] = None
     customer_context: str = ""
     requested_quantities: Dict[str, int] = field(default_factory=dict)
+    approved_quote_quantities: Dict[str, int] = field(default_factory=dict)
     restocked_items: Dict[str, int] = field(default_factory=dict)
+    restock_receipts: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     checked_items: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     last_quote_calculation: Optional[Dict[str, Any]] = None
     historical_quotes_checked: bool = False
@@ -48,10 +50,10 @@ class ResolvedLineItem(BaseModel):
 
     requested_text: str
     canonical_item_name: Optional[str] = None
-    quantity: int
+    quantity: int = Field(gt=0)
     unit_price: Optional[float] = None
-    on_hand_stock: int = 0
-    restock_qty: int = 0
+    on_hand_stock: int = Field(default=0, ge=0)
+    restock_qty: int = Field(default=0, ge=0)
     restock_ordered: bool = False
     estimated_delivery_date: Optional[str] = None
     status: Literal[
@@ -80,7 +82,7 @@ class QuoteInputItem(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
     item_name: str
-    quantity: int
+    quantity: int = Field(gt=0)
 
 
 class QuoteLineItem(BaseModel):
@@ -89,7 +91,7 @@ class QuoteLineItem(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
     item_name: str
-    quantity: int
+    quantity: int = Field(gt=0)
     unit_price: float
     line_subtotal: float
     discounted_line_total: float

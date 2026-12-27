@@ -16,6 +16,8 @@ NON_CATALOG_KEYWORDS: Tuple[str, ...] = (
     "frame",
     "magazine",
     "straw",
+    "paper clip",
+    "paperclip",
 )
 
 # Packaging units that cannot be silently equated 1:1 with individual sheets/items.
@@ -237,6 +239,19 @@ def resolve_catalog_item(
                 "detected_unit": detected_unit,
                 "match_note": f"Not carried in catalog (non-catalog item: '{bad_kw}').",
             }
+
+    # 2b. Reject generic non-party paper bags (while preserving "paper party bags")
+    if re.search(r"\bbags?\b", lower) and "party" not in lower:
+        return {
+            "query": query,
+            "matched": False,
+            "item_name": None,
+            "category": None,
+            "unit_price": None,
+            "ambiguous_unit": bool(detected_unit),
+            "detected_unit": detected_unit,
+            "match_note": "Not carried in catalog (only Paper party bags are carried).",
+        }
 
     # 3. Reject bare A3 paper when no matching finish/type SKU exists
     if re.search(r"\ba3\b", lower) and not any(
