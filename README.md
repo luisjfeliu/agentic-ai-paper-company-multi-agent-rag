@@ -50,44 +50,43 @@ All the files have been provided in the VS Code workspace on the Udacity platfor
 
 ## Local setup instructions
 
-1. Install dependencies
+1. Create a Python 3.11+ environment (tested on **Python 3.12**) and install dependencies:
 
-Make sure you have Python 3.8+ installed.
+```bash
+uv venv --python 3.12
+uv pip install --python .venv/bin/python -r requirements.txt
+```
 
-You can install all required packages using the provided requirements.txt file:
+Or with standard `pip`:
 
-`pip install -r requirements.txt`
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-If you're using smolagents, install it separately:
+This installs `pydantic-ai>=2.84.0,<3.0.0` alongside the starter data/database packages.
 
-`pip install smolagents`
+2. Create a `.env` file (or copy `.env.example`):
 
-For other options like pydantic-ai or npcsh[lite], refer to their documentation.
+```bash
+UDACITY_OPENAI_API_KEY=your_openai_key_here
+OPENAI_BASE_URL=https://openai.vocareum.com/v1
+```
 
-2. Create .env File
-
-Add your OpenAI-compatible API key:
-
-`UDACITY_OPENAI_API_KEY=your_openai_key_here`
-
-This project uses a custom OpenAI-compatible proxy hosted at https://openai.vocareum.com/v1.
-
-Use the `gpt-6-luna` model with `reasoning_effort` set to `"none"` (it takes tools only with that). With smolagents, create the model as the lessons do (`NoStopOpenAIServerModel` with `extra_body={"reasoning_effort": "none"}`), because gpt-6-luna rejects the `stop` parameter smolagents sends.
+The project uses the `gpt-6-luna` model via `https://openai.vocareum.com/v1` with `thinking=False` and `extra_body={"reasoning_effort": "none"}` (required for tool calls over Chat Completions in `pydantic-ai` 2.x).
 
 ## How to Run the Project
 
-Start by defining your agents in the `"YOUR MULTI AGENT STARTS HERE"` section inside `template.py`. Once your agent team is ready:
+The original starter database helpers remain in `project_starter.py`, while the multi-agent implementation lives in the modular `sales_team/` package injected via `PaperCompanyBackend`.
 
-1. Run the `run_test_scenarios()` function at the bottom of the script.
-2. This will simulate a series of customer requests.
-3. Your system should respond by coordinating inventory checks, generating quotes, and processing orders.
+Run the offline regression suite (no API key required):
 
-Output will include:
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
 
-- Agent responses
-- Cash and inventory updates
-- Final financial report
-- A `test_results.csv` file with all interaction logs
+Once orchestration is wired in `project_starter.py` (S07), run `run_test_scenarios()` to evaluate all sample requests and produce `test_results.csv`.
 
 ---
 

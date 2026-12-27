@@ -611,15 +611,38 @@ backend = PaperCompanyBackend(
     search_quote_history=search_quote_history,
 )
 
-llm_model = build_model()
+# Lazy model/agent getters so importing project_starter does not require an API key.
+_llm_model = None
+_inventory_agent = None
+_quoting_agent = None
 
-# Specialized worker agents (S04–S06)
-inventory_agent = create_inventory_agent(llm_model)
-quoting_agent = create_quoting_agent(llm_model)
-# sales_fulfillment_agent = create_sales_fulfillment_agent(llm_model)  # S06
 
-# Orchestration agent (S07)
-# orchestrator_agent = create_orchestrator_agent(llm_model, ...)       # S07
+def get_model():
+    """Lazily initialize and cache the pydantic-ai chat model."""
+    global _llm_model
+    if _llm_model is None:
+        _llm_model = build_model()
+    return _llm_model
+
+
+def get_inventory_agent():
+    """Lazily initialize and cache the Inventory Agent (S04)."""
+    global _inventory_agent
+    if _inventory_agent is None:
+        _inventory_agent = create_inventory_agent(get_model())
+    return _inventory_agent
+
+
+def get_quoting_agent():
+    """Lazily initialize and cache the Quoting Agent (S05)."""
+    global _quoting_agent
+    if _quoting_agent is None:
+        _quoting_agent = create_quoting_agent(get_model())
+    return _quoting_agent
+
+
+# sales_fulfillment_agent getter added in S06
+# orchestrator_agent getter added in S07
 
 
 # Run your test scenarios by writing them here. Make sure to keep track of them.

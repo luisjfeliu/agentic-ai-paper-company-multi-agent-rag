@@ -42,13 +42,13 @@ flowchart TB
         direction TB
         INV["<div style='text-align:left; min-width:310px'><b>Role: Catalog, Stock, Lead Times & Restocking</b><br/>• Maps phrasing to exact paper_supplies names<br/>• Flags non-catalog items & missed deadlines<br/>• Places cash-checked stock_orders only</div>"]
 
-        T_INV1["<div style='text-align:left; min-width:290px'><b>Tool: lookup_catalog_and_inventory</b><br/>Purpose: Resolve catalog & positive stock<br/>Helper: <b>get_all_inventory(as_of_date)</b> + paper_supplies<br/>I/O: (as_of_date) → {catalog_matches, stock_map}</div>"]
+        T_INV1["<div style='text-align:left; min-width:290px'><b>Tool: lookup_catalog_and_inventory</b><br/>Purpose: Resolve catalog & positive stock<br/>Helper: <b>get_all_inventory(as_of_date)</b> + paper_supplies<br/>I/O: (item_queries, date) → {catalog_matches, stock_map}</div>"]
 
         T_INV2["<div style='text-align:left; min-width:290px'><b>Tool: check_item_stock</b><br/>Purpose: Exact stock & min_stock_level for 1 item<br/>Helper: <b>get_stock_level(item_name, as_of_date)</b><br/>I/O: (item_name, as_of_date) → {stock, min_level}</div>"]
 
         T_INV3["<div style='text-align:left; min-width:290px'><b>Tool: estimate_restock_delivery</b><br/>Purpose: Supplier arrival date vs. deadline<br/>Helper: <b>get_supplier_delivery_date(date, qty)</b><br/>I/O: (request_date, qty) → {estimated_delivery_date}</div>"]
 
-        T_INV4["<div style='text-align:left; min-width:290px'><b>Tool: place_restock_order</b><br/>Purpose: Check solvency & record supplier restock<br/>Helpers: <b>get_cash_balance(as_of_date)</b>,<br/><b>create_transaction(item, 'stock_orders', qty, cost, date)</b><br/>I/O: (item, qty, date) → {ordered, cost, new_stock}</div>"]
+        T_INV4["<div style='text-align:left; min-width:290px'><b>Tool: place_restock_order</b><br/>Purpose: Check deadline/cash & record restock<br/>Helpers: <b>get_cash_balance</b>, <b>get_supplier_delivery_date</b>,<br/><b>get_stock_level</b>, <b>create_transaction('stock_orders')</b><br/>I/O: (item, qty, date) → {ordered, cost, new_stock}</div>"]
 
         INV <-->|"in: date / out: matches, stock_map"| T_INV1
         INV <-->|"in: item, date / out: stock, min"| T_INV2
@@ -60,7 +60,7 @@ flowchart TB
         direction TB
         QUO["<div style='text-align:left; min-width:300px'><b>Role: Quote History, Pricing & Bulk Discounts</b><br/>• Consults filtered historical quotes (drops -1 errors)<br/>• Computes deterministic catalog-grounded prices<br/>• Returns itemized quote + discount rationale</div>"]
 
-        T_QUO1["<div style='text-align:left; min-width:290px'><b>Tool: find_historical_quotes</b><br/>Purpose: Search past quotes (1–2 keywords);<br/>drop -1/error rows & flag 100x outliers<br/>Helper: <b>search_quote_history(search_terms, limit)</b><br/>I/O: (terms, limit) → List[CleanHistoricalQuote]</div>"]
+        T_QUO1["<div style='text-align:left; min-width:290px'><b>Tool: find_historical_quotes</b><br/>Purpose: Search past quotes (1–2 keywords);<br/>drop -1/error rows & flag 100x outliers<br/>Helper: <b>search_quote_history(search_terms, limit)</b><br/>I/O: (terms, limit) → {matches, match_count, outlier_count}</div>"]
 
         T_QUO2["<div style='text-align:left; min-width:290px'><b>Tool: calculate_itemized_quote</b><br/>Purpose: Deterministic pricing, tiered bulk<br/>discounts & clean rounding<br/>Source: <b>paper_supplies</b> unit_price<br/>I/O: (line_items) → {lines, discount, total, rationale}</div>"]
 
@@ -95,7 +95,7 @@ flowchart TB
         direction LR
         DB_CAT[("<b>paper_supplies</b><br/>46 catalog items<br/>(name, category, unit_price)")]
         DB_INV[("<b>inventory</b><br/>18 seeded items<br/>(min_stock_level, unit_price)")]
-        DB_TX[("<b>transactions</b><br/>stock_orders & sales<br/>(YYYY-MM-DD dates)")]
+        DB_TX[("<b>transactions</b><br/>stock_orders & sales<br/>YYYY-MM-DD dates")]
         DB_Q[("<b>quotes & quote_requests</b><br/>100 historical rows<br/>(5 invalid -1 rows filtered)")]
     end
 

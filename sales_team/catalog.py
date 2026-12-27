@@ -11,14 +11,23 @@ NON_CATALOG_KEYWORDS: Tuple[str, ...] = (
     "balloon",
     "ticket",
     "cardboard",
+    "sticker",
+    "vinyl",
+    "frame",
+    "magazine",
+)
+
+# Packaging units that cannot be silently equated 1:1 with individual sheets/items.
+AMBIGUOUS_UNIT_PATTERN = re.compile(
+    r"\b(reams?|packets?|packs?|boxes?|cases?|cartons?)\b", re.IGNORECASE
 )
 
 # Ordered alias rules mapping customer phrasing to exact paper_supplies names.
-# More specific phrases must appear before generic ones.
+# Product nouns MUST precede finish adjectives (e.g., cardstock before glossy/matte),
+# and generic finish rules require a paper/sheet noun to avoid false matches.
 CATALOG_ALIAS_RULES: List[Tuple[Tuple[str, ...], str]] = [
-    (("24x36",), "Large poster paper (24x36 inches)"),
-    (('24" x 36"',), "Large poster paper (24x36 inches)"),
-    (('24"x36"',), "Large poster paper (24x36 inches)"),
+    # Large-format & specialty specs (checked first)
+    (("24x36", "poster"), "Large poster paper (24x36 inches)"),
     (("large poster",), "Large poster paper (24x36 inches)"),
     (("36-inch", "banner"), "Rolls of banner paper (36-inch width)"),
     (("rolls of banner",), "Rolls of banner paper (36-inch width)"),
@@ -29,6 +38,7 @@ CATALOG_ALIAS_RULES: List[Tuple[Tuple[str, ...], str]] = [
     (("cover stock",), "100 lb cover stock"),
     (("80 lb", "text"), "80 lb text paper"),
     (("text paper",), "80 lb text paper"),
+    # Specific product nouns
     (("washi tape",), "Decorative adhesive tape (washi tape)"),
     (("decorative adhesive tape",), "Decorative adhesive tape (washi tape)"),
     (("party bag",), "Paper party bags"),
@@ -46,9 +56,12 @@ CATALOG_ALIAS_RULES: List[Tuple[Tuple[str, ...], str]] = [
     (("paper plate",), "Paper plates"),
     (("disposable cup",), "Disposable cups"),
     (("paper cup",), "Paper cups"),
+    # Cardstock & poster paper nouns BEFORE generic finishes (glossy/matte/colored)
+    (("cardstock",), "Cardstock"),
+    (("poster paper",), "Poster paper"),
+    (("poster board",), "Poster paper"),
+    (("posters",), "Poster paper"),
     (("photo paper",), "Photo paper"),
-    (("glossy",), "Glossy paper"),
-    (("matte",), "Matte paper"),
     (("construction paper",), "Construction paper"),
     (("wrapping paper",), "Wrapping paper"),
     (("glitter paper",), "Glitter paper"),
@@ -61,21 +74,31 @@ CATALOG_ALIAS_RULES: List[Tuple[Tuple[str, ...], str]] = [
     (("crepe paper",), "Crepe paper"),
     (("uncoated paper",), "Uncoated paper"),
     (("butcher paper",), "Butcher paper"),
-    (("bright-colored",), "Bright-colored paper"),
-    (("bright colored",), "Bright-colored paper"),
+    (("bright-colored", "paper"), "Bright-colored paper"),
+    (("bright colored", "paper"), "Bright-colored paper"),
     (("patterned paper",), "Patterned paper"),
     (("eco-friendly paper",), "Eco-friendly paper"),
     (("eco friendly paper",), "Eco-friendly paper"),
     (("heavyweight paper",), "Heavyweight paper"),
     (("kraft paper",), "Kraft paper"),
-    (("poster",), "Poster paper"),
-    (("cardstock",), "Cardstock"),
-    (("colored paper",), "Colored paper"),
-    (("colorful paper",), "Colored paper"),
-    (("recycled paper",), "Recycled paper"),
+    # Finish/material rules requiring a paper/sheet noun
+    (("glossy", "paper"), "Glossy paper"),
+    (("glossy", "sheet"), "Glossy paper"),
+    (("matte", "paper"), "Matte paper"),
+    (("matte", "sheet"), "Matte paper"),
+    (("recycled", "paper"), "Recycled paper"),
+    (("recycled", "sheet"), "Recycled paper"),
+    (("colored", "paper"), "Colored paper"),
+    (("colored", "sheet"), "Colored paper"),
+    (("colorful", "paper"), "Colored paper"),
+    (("colorful", "sheet"), "Colored paper"),
+    # Size / general office paper rules
     (("a4", "printer"), "A4 paper"),
     (("a4", "printing"), "A4 paper"),
+    (("a4", "copy"), "A4 paper"),
     (("a4", "white"), "A4 paper"),
+    (("a4", "size"), "A4 paper"),
+    (("a4", "sheet"), "A4 paper"),
     (("a4 paper",), "A4 paper"),
     (("standard copy paper",), "Standard copy paper"),
     (("standard printer paper",), "Standard copy paper"),
@@ -85,6 +108,31 @@ CATALOG_ALIAS_RULES: List[Tuple[Tuple[str, ...], str]] = [
     (("printer paper",), "Standard copy paper"),
     (("printing paper",), "Standard copy paper"),
 ]
+
+
+def _normalize_query_text(raw: str) -> str:
+    """Normalize quotes, whitespace, dimensions, and weight units for matching."""
+    text = re.sub(r"\s+", " ", raw.strip())
+    # Curly quotes/primes -> straight quotes
+    text = (
+        text.replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u00d7", "x")
+    )
+    lower = text.lower()
+    # Normalize dimension strings: 24" x 36", 24 x 36, 24"x36" -> 24x36
+    lower = re.sub(r'(\d+)\s*["\']?\s*x\s*(\d+)\s*["\']?', r"\1x\2", lower)
+    # Normalize weight units: 250gsm -> 250 gsm, 100lb -> 100 lb
+    lower = re.sub(r"(\d+)\s*(gsm|lb)\b", r"\1 \2", lower)
+    return lower
+
+
+def detect_ambiguous_unit(text: str) -> Optional[str]:
+    """Return the matched packaging unit (e.g., 'reams', 'packets') if present."""
+    match = AMBIGUOUS_UNIT_PATTERN.search(text or "")
+    return match.group(1).lower() if match else None
 
 
 def normalize_date_str(date_value: Union[str, datetime]) -> str:
@@ -138,12 +186,14 @@ def resolve_catalog_item(
 ) -> Dict[str, Union[bool, str, float, None]]:
     """Resolve free-text item phrasing to an exact ``paper_supplies`` entry.
 
-    Non-catalog items (such as balloons, tickets, cardboard, or plain A3 paper
-    without a matching finish) are explicitly rejected with ``matched=False``
-    and ``item_name=None``.
+    Non-catalog items (such as balloons, tickets, cardboard, stickers, vinyl,
+    frames, magazines, or plain A3 paper without a matching finish/type) are
+    explicitly rejected with ``matched=False`` and ``item_name=None``. Also
+    flags packaging units (reams, packets, boxes, etc.) via ``ambiguous_unit``.
     """
     cleaned = re.sub(r"\s+", " ", query.strip())
-    lower = cleaned.lower()
+    lower = _normalize_query_text(cleaned)
+    detected_unit = detect_ambiguous_unit(cleaned)
 
     if not lower:
         return {
@@ -152,6 +202,8 @@ def resolve_catalog_item(
             "item_name": None,
             "category": None,
             "unit_price": None,
+            "ambiguous_unit": False,
+            "detected_unit": None,
             "match_note": "Empty item query.",
         }
 
@@ -165,6 +217,8 @@ def resolve_catalog_item(
             "item_name": exact_name,
             "category": entry["category"],
             "unit_price": float(entry["unit_price"]),
+            "ambiguous_unit": bool(detected_unit),
+            "detected_unit": detected_unit,
             "match_note": "Exact catalog match.",
         }
 
@@ -177,12 +231,15 @@ def resolve_catalog_item(
                 "item_name": None,
                 "category": None,
                 "unit_price": None,
+                "ambiguous_unit": bool(detected_unit),
+                "detected_unit": detected_unit,
                 "match_note": f"Not carried in catalog (non-catalog item: '{bad_kw}').",
             }
 
-    # 3. Reject bare A3 paper when no matching finish/attribute SKU exists
+    # 3. Reject bare A3 paper when no matching finish/type SKU exists
     if re.search(r"\ba3\b", lower) and not any(
-        finish in lower for finish in ("glossy", "matte", "colored", "color", "poster")
+        attr in lower
+        for attr in ("glossy", "matte", "colored", "color", "poster", "cardstock")
     ):
         return {
             "query": query,
@@ -190,6 +247,8 @@ def resolve_catalog_item(
             "item_name": None,
             "category": None,
             "unit_price": None,
+            "ambiguous_unit": bool(detected_unit),
+            "detected_unit": detected_unit,
             "match_note": "No plain A3 paper SKU is carried in the catalog.",
         }
 
@@ -197,21 +256,42 @@ def resolve_catalog_item(
     for keywords, target_name in CATALOG_ALIAS_RULES:
         if all(kw in lower for kw in keywords):
             entry = catalog_by_name[target_name]
-            note = f"Mapped alias '{cleaned}' to catalog item '{target_name}'."
+            notes = [f"Mapped alias '{cleaned}' to catalog item '{target_name}'."]
             if target_name == "Cardstock" and "recycled" in lower:
-                note += (
-                    " Note: exact recycled cardstock SKU is unavailable; "
-                    "matched standard Cardstock."
+                notes.append(
+                    "Note: exact recycled cardstock SKU is unavailable; matched standard Cardstock."
+                )
+            if target_name == "Poster paper" and "poster board" in lower:
+                notes.append(
+                    "Note: material substitution — rigid poster board is not carried; matched Poster paper."
+                )
+            if target_name == "Cardstock" and any(
+                f in lower for f in ("glossy", "matte")
+            ):
+                notes.append(
+                    "Note: specialty glossy/matte cardstock finish is not separate; matched standard Cardstock."
+                )
+            if target_name == "Recycled paper" and "printer" in lower:
+                notes.append(
+                    "Note: matched Recycled paper to preserve recycled requirement."
                 )
             if re.search(r"\b(a3|a5)\b", lower):
-                note += " Note: size variant matched to closest catalog finish/type."
+                notes.append(
+                    "Note: size variant matched to closest catalog finish/type."
+                )
+            if detected_unit:
+                notes.append(
+                    f"Ambiguous packaging unit detected ('{detected_unit}'); confirm per-unit vs. pack quantity."
+                )
             return {
                 "query": query,
                 "matched": True,
                 "item_name": target_name,
                 "category": entry["category"],
                 "unit_price": float(entry["unit_price"]),
-                "match_note": note,
+                "ambiguous_unit": bool(detected_unit),
+                "detected_unit": detected_unit,
+                "match_note": " ".join(notes),
             }
 
     return {
@@ -220,5 +300,7 @@ def resolve_catalog_item(
         "item_name": None,
         "category": None,
         "unit_price": None,
+        "ambiguous_unit": bool(detected_unit),
+        "detected_unit": detected_unit,
         "match_note": f"No matching catalog item found for '{cleaned}'.",
     }

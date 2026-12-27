@@ -35,6 +35,9 @@ class OrderContext:
     deadline_date: Optional[str] = None
     customer_context: str = ""
     restocked_items: Dict[str, int] = field(default_factory=dict)
+    checked_items: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    last_quote_calculation: Optional[Dict[str, Any]] = None
+    historical_quotes_checked: bool = False
 
 
 class ResolvedLineItem(BaseModel):
