@@ -37,11 +37,12 @@ All **7 required starter helper functions** are actively used in tool definition
 
 - `project_starter.py` — Original starter helpers untouched, plus thin `PaperCompanyBackend` wiring, lazy agent getters, `call_multi_agent_system()`, and `run_test_scenarios()` (fixed `init_database(db_engine)`, full 46-SKU inventory valuation, and cent-rounded CSV reporting).
 - `sales_team/` — Modular package:
-  - `config.py` — Environment loading and `build_model()` factory (defaults to Vocareum `gpt-6-luna`; optional `LLM_PROVIDER=gemini` override).
+  - `config.py` — Environment loading and `build_model()` factory (targets Udacity/Vocareum `gpt-6-luna`).
   - `schemas.py` — `PaperCompanyBackend`, `OrderContext`, and strict Pydantic contracts (`allow_inf_nan=False`, `Field(gt=0)`).
   - `catalog.py` — `YYYY-MM-DD` date normalization/extraction, deterministic alias resolver, packaging-unit detection, and material-substitution flagging.
-  - `agents/inventory.py`, `agents/quoting.py`, `agents/sales.py`, `agents/orchestrator.py` — All 4 agents, tools, and output validators.
-- `tests/test_sales_team.py` — 59 offline regression tests using isolated temp SQLite DBs and `FunctionModel`.
+  - `animation.py` — Stdlib-only terminal progress animation with ANSI-free non-TTY fallback (S12).
+  - `agents/inventory.py`, `agents/quoting.py`, `agents/sales.py`, `agents/orchestrator.py`, `agents/advisor.py`, `agents/negotiation.py` — Core 4 agents, Business Advisor (Agent #5, S13), optional negotiation demo (S11), tools, and output validators.
+- `tests/test_sales_team.py` — 69 offline regression tests using isolated temp SQLite DBs and `FunctionModel`.
 - `quotes.csv`, `quote_requests.csv`, `quote_requests_sample.csv` — Starter datasets.
 
 ---
@@ -73,18 +74,6 @@ OPENAI_BASE_URL=https://openai.vocareum.com/v1
 
 By default, `build_model()` targets **`gpt-6-luna`** via `https://openai.vocareum.com/v1` with `thinking=False` and `extra_body={"reasoning_effort": "none"}` (required for tool calls over Chat Completions in `pydantic-ai` 2.x).
 
-### Optional Gemini Helium Override & Evaluation Provenance
-
-`sales_team/config.py` also supports an opt-in Gemini OpenAI-compatible override when Vocareum is unavailable:
-
-```bash
-LLM_PROVIDER=gemini
-LLM_MODEL=gemini-helium
-GEMINI_API_KEY=your_gemini_api_key_here
-```
-
-During S08 evaluation (2026-12-27), `https://openai.vocareum.com/v1/chat/completions` returned empty-body HTTP `500` errors across all models. With explicit user approval, the committed [`test_results.csv`](test_results.csv) (commit `ba0510b`) was generated live end-to-end using `LLM_PROVIDER=gemini LLM_MODEL=gemini-helium` from a fresh `seed=137` SQLite database. See [`reflection_report.md`](reflection_report.md) for full provenance and limitations.
-
 ---
 
 ## How to Run
@@ -112,7 +101,7 @@ Run the optional Stand Out demos (neither modifies `test_results.csv` or `munder
 .venv/bin/python project_starter.py --advisor --advisor-date 2025-04-17 --advisor-output advisory_report.md
 ```
 
-> **Note:** Default `run_test_scenarios()` calls `init_database(db_engine)`, which resets the database tables in `munder_difflin.db` to the initial `seed=137` snapshot and overwrites `test_results.csv`. (Prefix `LLM_PROVIDER=gemini LLM_MODEL=gemini-helium` when using the optional Gemini override.)
+> **Note:** Default `run_test_scenarios()` calls `init_database(db_engine)`, which resets the database tables in `munder_difflin.db` to the initial `seed=137` snapshot and overwrites `test_results.csv`.
 
 ---
 

@@ -120,9 +120,8 @@ class TestLazyImport(unittest.TestCase):
         )
         self.assertIn("OK", proc.stdout)
 
-    def test_build_model_defaults_to_vocareum_and_supports_gemini_override(self):
+    def test_build_model_defaults_to_vocareum_and_requires_api_key(self):
         from sales_team.config import (
-            DEFAULT_GEMINI_MODEL_NAME,
             DEFAULT_MODEL_NAME,
             build_model,
         )
@@ -138,17 +137,13 @@ class TestLazyImport(unittest.TestCase):
 
             with mock.patch.dict(
                 os.environ,
-                {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "dummy-gemini-key"},
+                {"OPENAI_API_KEY": "dummy-openai-key"},
                 clear=True,
             ):
-                m_gemini = build_model()
-                self.assertEqual(m_gemini.model_name, DEFAULT_GEMINI_MODEL_NAME)
+                m_fallback = build_model(model_name="gpt-4o-mini")
+                self.assertEqual(m_fallback.model_name, "gpt-4o-mini")
 
-            with mock.patch.dict(
-                os.environ,
-                {"LLM_PROVIDER": "gemini"},
-                clear=True,
-            ):
+            with mock.patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(RuntimeError):
                     build_model()
 
