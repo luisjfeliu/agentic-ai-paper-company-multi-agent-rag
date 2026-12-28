@@ -11,7 +11,7 @@ A modular **5-agent** sales, inventory, quoting, fulfillment, and business-advis
 | Evaluation output | [`test_results.csv`](test_results.csv) | Full 20-request evaluation across `quote_requests_sample.csv` (`7` Fulfilled, `9` Partially Fulfilled, `4` Unable to Fulfill; `16` with sales, `14` changing net cash) |
 | Reflection report | [`reflection_report.md`](reflection_report.md) | Full self-contained architecture walkthrough, helper mappings, quantitative evaluation analysis, case studies, limitations, Stand Out extensions, and 4 concrete improvements |
 | Business Advisory report | [`advisory_report.md`](advisory_report.md) | Read-only post-evaluation operational report produced by Agent #5 (`business_advisor_agent`, `--advisor`) |
-| Offline test suite | [`tests/test_sales_team.py`](tests/test_sales_team.py) | 65 offline regression tests covering catalog resolution, strict `"before"` deadlines, PII scrubbing, stock/in-transit math, quoting, sales idempotency, unresolved-write recovery, substitution approval, orchestration, animation, negotiation, and advisory analytics |
+| Offline test suite | [`tests/test_sales_team.py`](tests/test_sales_team.py) | 69 offline regression tests covering catalog resolution, strict `"before"` deadlines, PII scrubbing, stock/in-transit math, quoting, sales idempotency, unresolved-write recovery, substitution approval, orchestration, animation, negotiation, and advisory analytics |
 
 ---
 
