@@ -1,7 +1,9 @@
 """Optional S11 Customer Negotiation Agent and bounded multi-turn demo runner."""
 
+import contextlib
 import os
 import re
+import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Optional
 
@@ -12,7 +14,7 @@ from sqlalchemy import create_engine
 from sales_team.agents.inventory import get_in_transit_stock_info
 from sales_team.agents.orchestrator import (
     _sanitize_non_catalog_label,
-    handle_customer_request,
+    handle_customer_request_with_context,
 )
 from sales_team.agents.quoting import select_discount_tier
 from sales_team.animation import TerminalProgressAnimator
@@ -212,6 +214,16 @@ def _format_lines_as_request(
     return f"Please fulfill:\n{bullets}\n{dl_clause} (Date of request: {request_date})"
 
 
+def _normalize_lines_signature(
+    lines: List[RequestedOrderLine],
+) -> List[tuple[str, int]]:
+    """Return a normalized sorted signature for comparing presented vs. revised lines."""
+    return sorted(
+        (re.sub(r"\s+", " ", line.requested_text or "").strip().lower(), int(line.quantity))
+        for line in lines
+    )
+
+
 def run_negotiation_session(
     backend: PaperCompanyBackend,
     customer_agent: Agent[None, CustomerNegotiationTurn],
@@ -222,8 +234,11 @@ def run_negotiation_session(
 ) -> NegotiationOutcome:
     """Run a bounded (1–3 round) context-driven negotiation with zero pre-commit writes.
 
-    Database mutations occur ONLY if the customer explicitly returns ``decision="accept"``
-    for an offer containing fulfillable items.
+    Persona constraints (``max_budget``, ``accepts_substitutes``) are enforced in
+    code. Any changed lines, deadline, or newly approved substitutes on an ``accept``
+    turn are treated as a counter-offer so revised prices are always presented before
+    commitment. Database mutations occur ONLY on an unchanged, in-policy ``accept``
+    bound to the exact offered SKU quantities, deadline, and total.
     """
     bounded_rounds = max(1, min(3, int(max_rounds)))
     norm_req = normalize_date_str(persona.request_date)
@@ -234,6 +249,7 @@ def run_negotiation_session(
     approved_subs: set[str] = set()
     transcript: List[Dict[str, Any]] = []
     catalog = backend.catalog_by_name
+    policy_feedback: Optional[str] = None
 
     for round_num in range(1, bounded_rounds + 1):
         offer = build_negotiation_offer(
@@ -251,6 +267,8 @@ def run_negotiation_session(
             }
         )
 
+        feedback_block = f"\nPolicy / Process Feedback: {policy_feedback}\n" if policy_feedback else ""
+        policy_feedback = None
         prompt = (
             f"Persona:\n"
             f"- Job: {persona.job}\n"
@@ -260,33 +278,40 @@ def run_negotiation_session(
             f"- Max budget: {f'${persona.max_budget:.2f}' if persona.max_budget else 'Flexible'}\n"
             f"- Accepts substitutes if needed: {persona.accepts_substitutes}\n"
             f"- Initial request: {persona.initial_request}\n"
-            f"- Round {round_num} of {bounded_rounds}\n\n"
+            f"- Round {round_num} of {bounded_rounds}\n"
+            f"{feedback_block}\n"
             f"Sales team pre-acceptance offer:\n{offer}\n\n"
             f"Prior approved substitutes: {sorted(approved_subs)}\n"
             "Respond with decision='accept', 'counter', or 'walk_away'."
         )
         turn: CustomerNegotiationTurn = customer_agent.run_sync(prompt).output
 
-        # Merge only valid canonical substitute names explicitly approved by customer.
-        for raw_sub in turn.approved_substitutes:
-            canon = find_canonical_name(raw_sub, catalog)
-            if canon:
-                approved_subs.add(canon)
-
-        transcript.append(
-            {
-                "round": round_num,
-                "speaker": "customer",
-                "decision": turn.decision,
-                "message": turn.customer_message,
-                "rationale": turn.rationale,
-                "approved_substitutes": sorted(approved_subs),
-            }
+        disallowed_sub_attempt = (
+            not persona.accepts_substitutes and bool(turn.approved_substitutes)
         )
+        newly_added_subs: set[str] = set()
+        if persona.accepts_substitutes:
+            for raw_sub in turn.approved_substitutes:
+                canon = find_canonical_name(raw_sub, catalog)
+                if canon and canon not in approved_subs:
+                    newly_added_subs.add(canon)
+
+        turn_entry: Dict[str, Any] = {
+            "round": round_num,
+            "speaker": "customer",
+            "decision": turn.decision,
+            "message": turn.customer_message,
+            "rationale": turn.rationale,
+            "approved_substitutes": sorted(approved_subs | newly_added_subs),
+        }
+        transcript.append(turn_entry)
 
         if turn.decision == "walk_away":
+            turn_entry["effective_decision"] = "walk_away"
             return NegotiationOutcome(
                 status="declined",
+                customer_decision="declined",
+                fulfillment_status="not_attempted",
                 rounds_completed=round_num,
                 transcript=transcript,
                 final_response=(
@@ -298,48 +323,189 @@ def run_negotiation_session(
             )
 
         if turn.decision == "accept":
-            final_lines = turn.revised_lines or current_lines
-            final_dl = (
-                normalize_date_str(turn.revised_deadline)
-                if turn.revised_deadline
-                else current_dl
-            )
-            # Re-check offer with any newly approved substitutes before committing.
-            final_offer = build_negotiation_offer(
-                backend=backend,
-                request_date=norm_req,
-                deadline_date=final_dl,
-                requested_lines=final_lines,
-                approved_substitutes=approved_subs,
-            )
-            if not final_offer["fulfillable_items"]:
+            proposed_lines = list(turn.revised_lines) if turn.revised_lines else current_lines
+            invalid_dl = False
+            proposed_dl = current_dl
+            if turn.revised_deadline:
+                try:
+                    proposed_dl = normalize_date_str(turn.revised_deadline)
+                except (ValueError, TypeError):
+                    invalid_dl = True
+
+            # Enforce persona substitute policy before accepting any changes.
+            if disallowed_sub_attempt:
+                reason = (
+                    "Persona policy forbids approving substitutes "
+                    "(accepts_substitutes=False)."
+                )
+                turn_entry["effective_decision"] = "policy_blocked"
+                turn_entry["policy_reason"] = reason
+                if round_num < bounded_rounds:
+                    policy_feedback = f"{reason} Counter without substitutes or walk away."
+                    continue
                 return NegotiationOutcome(
                     status="declined",
+                    customer_decision="policy_blocked",
+                    fulfillment_status="not_attempted",
                     rounds_completed=round_num,
                     transcript=transcript,
                     final_response=(
-                        "No fulfillable items matched the accepted terms. "
+                        f"Acceptance blocked by persona policy: {reason} "
                         "No items were ordered and no charge was made."
                     ),
                     total_charged=0.0,
                     approved_substitutes=sorted(approved_subs),
                 )
 
-            req_str = _format_lines_as_request(final_lines, norm_req, final_dl)
-            final_resp = handle_customer_request(
+            terms_changed = (
+                invalid_dl
+                or _normalize_lines_signature(proposed_lines)
+                != _normalize_lines_signature(current_lines)
+                or proposed_dl != current_dl
+                or bool(newly_added_subs)
+            )
+            if terms_changed:
+                turn_entry["effective_decision"] = "counter"
+                turn_entry["note"] = (
+                    "Changed terms on accept; presenting revised offer before commitment."
+                )
+                current_lines = proposed_lines
+                if not invalid_dl:
+                    current_dl = proposed_dl
+                approved_subs.update(newly_added_subs)
+                if round_num < bounded_rounds:
+                    policy_feedback = (
+                        "You changed order lines, deadline, or approved substitutes while "
+                        "accepting. Review the revised offer and explicitly accept it "
+                        "unchanged to finalize."
+                    )
+                    continue
+                return NegotiationOutcome(
+                    status="max_rounds_reached",
+                    customer_decision="max_rounds_reached",
+                    fulfillment_status="not_attempted",
+                    rounds_completed=round_num,
+                    transcript=transcript,
+                    final_response=(
+                        f"Negotiation ended after {bounded_rounds} rounds: terms changed "
+                        "on final turn without presenting the revised offer. "
+                        "No items were ordered and no charge was made."
+                    ),
+                    total_charged=0.0,
+                    approved_substitutes=sorted(approved_subs),
+                )
+
+            # Enforce fulfillability and persona budget on unchanged offer.
+            if not offer["fulfillable_items"]:
+                reason = "No fulfillable items matched the accepted offer."
+                turn_entry["effective_decision"] = "policy_blocked"
+                turn_entry["policy_reason"] = reason
+                if round_num < bounded_rounds:
+                    policy_feedback = f"{reason} Adjust lines/deadline or walk away."
+                    continue
+                return NegotiationOutcome(
+                    status="declined",
+                    customer_decision="policy_blocked",
+                    fulfillment_status="not_attempted",
+                    rounds_completed=round_num,
+                    transcript=transcript,
+                    final_response=(
+                        f"{reason} No items were ordered and no charge was made."
+                    ),
+                    total_charged=0.0,
+                    approved_substitutes=sorted(approved_subs),
+                )
+
+            offer_total = round(float(offer["final_total"]), 2)
+            if (
+                persona.max_budget is not None
+                and offer_total > float(persona.max_budget) + 1e-6
+            ):
+                reason = (
+                    f"Offer total ${offer_total:.2f} exceeds max budget "
+                    f"${float(persona.max_budget):.2f}."
+                )
+                turn_entry["effective_decision"] = "policy_blocked"
+                turn_entry["policy_reason"] = reason
+                if round_num < bounded_rounds:
+                    policy_feedback = (
+                        f"{reason} Counter with lower quantities or walk away."
+                    )
+                    continue
+                return NegotiationOutcome(
+                    status="declined",
+                    customer_decision="policy_blocked",
+                    fulfillment_status="not_attempted",
+                    rounds_completed=round_num,
+                    transcript=transcript,
+                    final_response=(
+                        f"Acceptance blocked by persona policy: {reason} "
+                        "No items were ordered and no charge was made."
+                    ),
+                    total_charged=0.0,
+                    approved_substitutes=sorted(approved_subs),
+                )
+
+            turn_entry["effective_decision"] = "accept"
+            accepted_lines = [
+                RequestedOrderLine(
+                    requested_text=str(item["item_name"]),
+                    quantity=int(item["quantity"]),
+                )
+                for item in offer["fulfillable_items"]
+            ]
+            accepted_qty_map = {
+                str(item["item_name"]): int(item["quantity"])
+                for item in offer["fulfillable_items"]
+            }
+            req_str = _format_lines_as_request(accepted_lines, norm_req, current_dl)
+            final_resp, order_ctx = handle_customer_request_with_context(
                 backend=backend,
                 orchestrator_agent=orchestrator_agent,
                 request_text=req_str,
                 request_date=norm_req,
-                deadline_date=final_dl,
-                customer_context=f"{persona.job} organizing {persona.event} ({persona.need_size}, mood: {persona.mood})",
+                deadline_date=current_dl,
+                customer_context=(
+                    f"{persona.job} organizing {persona.event} "
+                    f"({persona.need_size}, mood: {persona.mood})"
+                ),
                 progress_callback=progress_callback,
                 approved_substitutes=approved_subs,
+                accepted_offer_quantities=accepted_qty_map,
+                accepted_offer_total=offer_total,
+                accepted_offer_deadline=current_dl,
             )
-            m = re.search(r"Total charged:\s*\$([0-9,]+\.[0-9]{2})", final_resp)
-            charged = float(m.group(1).replace(",", "")) if m else 0.0
+
+            # Derive verified outcome strictly from OrderContext, never prose regex.
+            receipt = order_ctx.fulfillment_receipt
+            has_committed = receipt is not None and any(
+                line.committed for line in receipt.lines
+            )
+            if order_ctx.pending_verification:
+                fulfillment_status = "pending_verification"
+                outcome_status = "pending_verification"
+                charged = 0.0
+            elif has_committed and receipt is not None:
+                charged = round(float(receipt.total_charged), 2)
+                if receipt.status == "fulfilled" and not order_ctx.service_error:
+                    fulfillment_status = "fulfilled"
+                    outcome_status = "fulfilled"
+                else:
+                    fulfillment_status = "partially_fulfilled"
+                    outcome_status = "partially_fulfilled"
+            elif order_ctx.service_error:
+                fulfillment_status = "service_error"
+                outcome_status = "failed"
+                charged = 0.0
+            else:
+                fulfillment_status = "rejected"
+                outcome_status = "failed"
+                charged = 0.0
+
             return NegotiationOutcome(
-                status="accepted",
+                status=outcome_status,
+                customer_decision="accepted",
+                fulfillment_status=fulfillment_status,
                 rounds_completed=round_num,
                 transcript=transcript,
                 final_response=final_resp,
@@ -347,7 +513,16 @@ def run_negotiation_session(
                 approved_substitutes=sorted(approved_subs),
             )
 
-        # Counter-offer: apply customer revisions for the next round.
+        # Counter-offer: apply customer revisions while enforcing persona substitute policy.
+        turn_entry["effective_decision"] = "counter"
+        if disallowed_sub_attempt:
+            policy_feedback = (
+                "Persona policy forbids approving substitutes "
+                "(accepts_substitutes=False); substitute approval ignored."
+            )
+            turn_entry["policy_reason"] = policy_feedback
+        elif newly_added_subs:
+            approved_subs.update(newly_added_subs)
         if turn.revised_lines:
             current_lines = list(turn.revised_lines)
         if turn.revised_deadline:
@@ -358,6 +533,8 @@ def run_negotiation_session(
 
     return NegotiationOutcome(
         status="max_rounds_reached",
+        customer_decision="max_rounds_reached",
+        fulfillment_status="not_attempted",
         rounds_completed=bounded_rounds,
         transcript=transcript,
         final_response=(
@@ -423,15 +600,27 @@ def run_negotiation_demo(
         outcomes: List[NegotiationOutcome] = []
         for idx, persona in enumerate(scenarios, start=1):
             print(f"\n=== Negotiation Demo {idx}: {persona.job} ({persona.event}, mood={persona.mood}) ===")
-            with TerminalProgressAnimator(enabled=animate) as animator:
-                outcome = run_negotiation_session(
-                    backend=demo_backend,
-                    customer_agent=customer_agent,
-                    orchestrator_agent=orchestrator_agent,
-                    persona=persona,
-                    max_rounds=3,
-                    progress_callback=animator.emit if animate else None,
-                )
+            customer_out = sys.stdout
+            with TerminalProgressAnimator(enabled=animate, stream=customer_out) as animator:
+                if animate:
+                    with contextlib.redirect_stdout(sys.stderr):
+                        outcome = run_negotiation_session(
+                            backend=demo_backend,
+                            customer_agent=customer_agent,
+                            orchestrator_agent=orchestrator_agent,
+                            persona=persona,
+                            max_rounds=3,
+                            progress_callback=animator.emit,
+                        )
+                else:
+                    outcome = run_negotiation_session(
+                        backend=demo_backend,
+                        customer_agent=customer_agent,
+                        orchestrator_agent=orchestrator_agent,
+                        persona=persona,
+                        max_rounds=3,
+                        progress_callback=None,
+                    )
             for entry in outcome.transcript:
                 if entry["speaker"] == "sales_team":
                     off = entry["offer"]
@@ -446,7 +635,12 @@ def run_negotiation_demo(
                         f"  [Round {entry['round']} Customer ({entry['decision']})] "
                         f"{entry['message']}"
                     )
-            print(f"  => Outcome: {outcome.status} | charged=${outcome.total_charged:.2f}")
+            print(
+                f"  => Outcome: {outcome.status} "
+                f"(customer={outcome.customer_decision}, "
+                f"fulfillment={outcome.fulfillment_status}) | "
+                f"charged=${outcome.total_charged:.2f}"
+            )
             outcomes.append(outcome)
         return outcomes
     finally:

@@ -2,53 +2,46 @@
 
 ## Executive Summary
 
-As of 2025-04-17, Beaver's Choice Paper Company holds $44,968.80 in cash and $4,699.60 in inventory across 17 stocked SKUs ($0.00 unseeded inventory), totaling $49,668.40 in assets—a net decline of -$331.60 versus the $50,000.00 initial baseline. Crucially, this exact -$331.60 asset erosion matches `total_discounts_given` ($331.60) to the penny because list prices equal unit restock costs across top-selling SKUs, turning every discount into a direct loss (33 sales rows totaling 32,850 units / $3,493.90 revenue vs. 28 post-seed restock rows totaling 31,038 units / $3,584.80 cost). On the fulfillment side, only 7 of 20 requests were fully Fulfilled (9 Partially Fulfilled, 4 Unable to Fulfill), driven primarily by 16 `deadline missed` lines, 4 `unavailable` non-catalog lines (including 10,000 tickets and 5,000 sheets of A3 paper), 4 `needs approval` substitution lines, and 2 `ambiguous unit` lines. Four core seeded SKUs are depleted or sitting exactly at their minimum stock threshold (Colored paper at 0/143, A4 paper at 135/135, Cardstock at 148/148, Glossy paper at 147/147). Immediate priorities are implementing margin-positive pricing with strict discount floors, replenishing and raising safety stock for top-velocity SKUs, shortening lead times, expanding the catalog for high-volume requests, and eliminating ordering/approval friction.
+As of 2025-04-17, Beaver's Choice Paper Company holds $44,968.80 in cash and $4,699.60 in inventory across 17 positive-stock SKUs (0.00 unseeded value), totaling $49,668.40 in assets—a -$331.60 decline from the initial $50,000.00 baseline. Critically, that -$331.60 asset decline matches total discounts given ($331.60) exactly, showing that orders are priced at procurement cost before discounting, turning every discount into direct margin erosion. Across 33 real sales rows (32,850 units, $3,493.90 revenue) and 28 post-seed restock rows (31,038 units, $3,584.80 cost), high-volume SKUs such as Flyers, Poster paper, Matte paper, and Recycled paper generated net cash losses equal to discounts granted. Operationally, 4 seeded SKUs are depleted or at minimum stock (Colored paper at 0/143, A4 paper at 135/135, Glossy paper at 147/147, and Cardstock at 148/148). Of 20 analyzed customer requests (7 Fulfilled, 9 Partially Fulfilled, 4 Unable to Fulfill), 27 unfulfilled lines break down into deadline missed (16), needs approval (5), unavailable (4), and ambiguous unit (2). Immediate priorities are enforcing cost-plus pricing/discount floors, replenishing critical SKUs with velocity-based safety stock, shortening supplier lead times, and tightening quoting workflows.
 
 ## Key Metrics
 
-- **unfulfilled_line_counts:** `{"deadline missed": 16, "unavailable": 4, "ambiguous unit": 2, "needs approval": 4}`
-- **total_charged_in_results:** `$3,493.90`
-- **post_seed_restock_units:** `31038`
-- **full_total_assets:** `$49,668.40`
-- **unseeded_inventory_value:** `0`
-- **total_requests_analyzed:** `20`
-- **post_seed_restock_rows:** `28`
-- **status_counts:** `{"Fulfilled": 7, "Partially Fulfilled": 9, "Unable to Fulfill": 4}`
-- **full_inventory_value:** `$4,699.60`
-- **low_or_depleted_count:** `4`
-- **real_sales_revenue:** `$3,493.90`
-- **positive_stock_sku_count:** `17`
-- **asset_change_vs_initial_50k:** `$-331.60`
-- **total_discounts_given:** `$331.60`
-- **cash_balance:** `$44,968.80`
-- **post_seed_restock_cost:** `$3,584.80`
-- **real_sales_units:** `32850`
 - **real_sales_rows:** `33`
-- **starter_inventory_value:** `$4,699.60`
+- **full_inventory_value:** `$4,699.60`
+- **unfulfilled_line_counts:** `{'deadline missed': 16, 'unavailable': 4, 'ambiguous unit': 2, 'needs approval': 5}`
+- **total_discounts_given:** `$331.60`
+- **real_sales_units:** `32850`
+- **total_unfulfilled_lines:** `27`
+- **post_seed_restock_cost:** `$3,584.80`
+- **cash_balance:** `$44,968.80`
+- **post_seed_restock_rows:** `28`
+- **full_total_assets:** `$49,668.40`
+- **total_requests_analyzed:** `20`
+- **real_sales_revenue:** `$3,493.90`
 
 ## Operational Recommendations
 
-### 1. [HIGH] Eliminate Zero-Margin Pricing and Enforce Discount Floors (`pricing`)
-- **Evidence:** `asset_change_vs_initial_50k` is -$331.60 ($49,668.40 vs. $50,000.00), matching `total_discounts_given` ($331.60) exactly. Total sales revenue ($3,493.90 across 32,850 units) trails post-seed restock cost ($3,584.80 across 31,038 units). Negative cash flow hit every SKU replenished 1:1 with sales: Flyers (5,000 sold, $675.00 rev, $750.00 cost, $75.00 discount, -$75.00 net), Poster paper (2,500 sold, $568.75 rev, $625.00 cost, $56.25 discount, -$56.25 net), A4 paper (10,250 sold, $462.50 rev, $505.65 cost, $50.00 discount, -$43.15 net), Matte paper (2,300 sold, $378.67 rev, $414.00 cost, $35.33 discount, -$35.33 net), and Recycled paper (3,000 sold, $216.00 rev, $240.00 cost, $24.00 discount, -$24.00 net). Positive cash flows on Cardstock (+$38.25), Glossy paper (+$59.23), and Colored paper (+$54.73) resulted only from drawing down seeded stock rather than true gross margin.
-- **Recommended Action:** Introduce a target gross markup above unit restock cost (e.g., 20–30% floor margin) across all SKUs and cap bulk discounts so net realized price always exceeds procurement cost plus handling overhead. Require manager approval before any discount reduces net unit margin below 10%.
-- **Expected Impact:** Stops the -$331.60 discount-driven asset leak immediately and converts $3,493.90+ in period sales volume into positive net cash flow (a 20% gross margin floor on $3,825.50 pre-discount sales value would generate ~$765 in gross profit per comparable cycle before overhead).
+### 1. [HIGH] Enforce Cost-Plus Margin Floors and Discount Governance (`pricing`)
+- **Evidence:** Total asset change vs. initial $50,000.00 is -$331.60 ($49,668.40 full total assets), matching total_discounts_given ($331.60) exactly. Across 33 real sales rows (32,850 units, $3,493.90 revenue) vs. 28 post-seed restock rows (31,038 units, $3,584.80 cost), pass-through SKUs show net cash losses identical to discounts: Flyers (5,000 sold/restocked, $675.00 revenue vs. $750.00 cost, $75.00 discount, -$75.00 net cash flow), Poster paper (2,500 sold/restocked, $568.75 revenue vs. $625.00 cost, $56.25 discount, -$56.25 net cash flow), Matte paper (2,300 sold/restocked, $378.67 revenue vs. $414.00 cost, $35.33 discount, -$35.33 net cash flow), and Recycled paper (3,000 sold/restocked, $216.00 revenue vs. $240.00 cost, $24.00 discount, -$24.00 net cash flow). A4 paper also had negative cash flow of -$43.15 (10,250 units sold, $462.50 revenue, $50.00 discount vs. 10,113 units restocked, $505.65 cost).
+- **Recommended Action:** Implement a mandatory cost-plus gross margin floor (e.g., 15–20% markup over landed unit restock cost) before allowing any promotional or volume discounts, and cap discounts so net selling prices never drop below unit procurement cost. Pair discount eligibility with minimum order volumes or rapid payment terms.
+- **Expected Impact:** Eliminates the -$331.60 asset erosion caused by below-cost discounting. On equivalent pre-discount sales volume ($3,825.50), shifting from 0% markup to a 15% cost-plus floor with capped discounting moves gross margin cleanly into positive territory.
 
-### 2. [HIGH] Replenish Depleted Stock and Recalibrate Safety Stock Levels (`inventory`)
-- **Evidence:** 4 core seeded SKUs are depleted or exactly at minimum stock: Colored paper (0 vs. 143 min; 2,800 sold vs. 2,012 restocked; 2 unfulfilled requests for 5,500 units), A4 paper (135 vs. 135 min; 10,250 sold; 6 unfulfilled requests for 17,200 units), Cardstock (148 vs. 148 min; 2,800 sold vs. 2,353 restocked; 3 unfulfilled requests for 1,200 units), and Glossy paper (147 vs. 147 min; 2,300 sold vs. 1,860 restocked; 1 unfulfilled request for 2,000 units). Current total inventory ($4,699.60 across 17 positive-stock SKUs) leaves zero buffer against multi-thousand-unit institutional orders.
-- **Recommended Action:** Immediately replenish depleted Colored paper and raise `min_stock_level` / reorder points for the top 4 core SKUs (A4 paper, Colored paper, Cardstock, Glossy paper) plus Poster paper and Standard copy paper using rolling demand velocity rather than static ~140-unit minimums.
-- **Expected Impact:** Eliminates immediate stockouts on Colored paper and builds buffer coverage against peak requests across A4 paper, Cardstock, and Glossy paper, protecting high-frequency repeat demand.
+### 2. [HIGH] Replenish Depleted Seeded SKUs and Set Velocity-Based Safety Stock (`inventory`)
+- **Evidence:** Four seeded SKUs are completely depleted or sitting at exact minimum thresholds: Colored paper (0 units vs. 143 min_stock_level; 2,800 units sold vs. 2,012 restocked), A4 paper (135 units vs. 135 min_stock_level; 10,250 units sold vs. 10,113 restocked), Glossy paper (147 units vs. 147 min_stock_level; 2,300 units sold vs. 1,860 restocked), and Cardstock (148 units vs. 148 min_stock_level; 2,800 units sold vs. 2,353 restocked). Only 17 of 46 catalog SKUs carry positive stock ($4,699.60 total inventory value; $0.00 unseeded). These static minimums cover less than 1.5% of A4 paper's observed sales volume.
+- **Recommended Action:** Issue immediate replenishment orders for Colored paper, A4 paper, Cardstock, and Glossy paper above their current minimums, funded from the $44,968.80 cash reserve. Replace static 135–148 unit min_stock_level settings with velocity-based reorder points calibrated to actual order sizes and restock lead times.
+- **Expected Impact:** Restores service readiness on depleted and at-minimum core SKUs, stabilizes buffer coverage for recurring bulk orders, and reduces reactive emergency restocking cycles.
 
-### 3. [HIGH] Shorten Supplier Lead Times and Pre-Stage Bulk SKUs to Cut Deadline Misses (`lead_time`)
-- **Evidence:** Only 7 of 20 requests were Fulfilled (9 Partially Fulfilled, 4 Unable to Fulfill). `deadline missed` is the single largest unfulfilled-demand cause with 16 unfulfilled line items, concentrated in A4 paper (6 requests, 17,200 unfulfilled units), Colored paper (2 requests, 5,500 units), Poster paper (2 requests, 2,100 units), Glossy paper (1 request, 2,000 units), Standard copy paper (2 requests, 1,500 units), and Cardstock (3 requests, 1,200 units).
-- **Recommended Action:** Negotiate expedited replenishment tiers/backup suppliers for high-velocity SKUs and implement proactive demand-triggered pre-staging so large orders (e.g., 2,000–10,000+ units) do not depend exclusively on slow just-in-time restocks.
-- **Expected Impact:** Substantially increases full-order fulfillment rate above the current 35% (7/20) baseline and recovers a large share of the 16 deadline-missed line items, directly boosting realized revenue.
+### 3. [HIGH] Shorten Supplier Lead Times and Pre-Position Buffer Stock for Deadline-Sensitive SKUs (`lead_time`)
+- **Evidence:** Out of 20 analyzed requests (7 Fulfilled, 9 Partially Fulfilled, 4 Unable to Fulfill), 16 of 27 unfulfilled lines (59.3%) are in the 'deadline missed' category. Strictly within 'deadline missed', unfulfilled demand totals 32,100 units across 9 SKUs: A4 paper (6 requests, 17,200 units), Colored paper (2 requests, 5,500 units), Glossy paper (1 request, 2,000 units), Paper napkins (1 request, 2,000 units), Poster paper (1 request, 2,000 units), Matte paper (1 request, 1,500 units), Standard copy paper (1 request, 1,000 units), Cardstock (2 requests, 700 units), and Construction paper (1 request, 200 units).
+- **Recommended Action:** Negotiate shorter lead-time SLAs and backup supplier options for high-velocity paper SKUs, pre-position rolling buffer stock for the top recurring grades (starting with A4 paper and Colored paper), and align quote delivery-date commitments with verified supplier turnaround windows.
+- **Expected Impact:** Directly targets the largest source of unfulfilled demand (16 of 27 unfulfilled lines), lifting full-order fulfillment above 35% (7/20 requests) and recovering substantial revenue lost to missed delivery deadlines.
 
-### 4. [MEDIUM] Add High-Demand Non-Catalog Items via Vetted Partner Sourcing (`catalog`)
-- **Evidence:** `unavailable` accounts for 4 unfulfilled lines, including single-request volume spikes for `tickets` (10,000 units, 1 request) and `sheets of A3 paper` (5,000 units, 1 request)—15,000 unfulfilled units across just two SKUs. Currently `unseeded_inventory_value` is $0.00, confirming no stocked position or ready supplier program captured these requests.
-- **Recommended Action:** Evaluate adding `A3 paper` and custom-print `tickets` (or establishing vetted dropship/partner suppliers for both) so high-volume non-catalog requests can be quoted and fulfilled without tying up working capital in speculative inventory.
-- **Expected Impact:** Expands addressable demand by up to 15,000+ units per cycle on non-catalog paper/print SKUs while preserving cash balance ($44,968.80) via drop-ship or made-to-order sourcing.
+### 4. [MEDIUM] Assess Selective Catalog Expansion and Partner Sourcing for Non-Catalog Demand (`catalog`)
+- **Evidence:** Strictly within the 'unavailable' category, 4 of 27 unfulfilled lines (14.8%) stem from non-catalog requests totaling 15,700 units: tickets (1 request, 10,000 units), sheets of A3 paper (1 request, 5,000 units), reams of cardboard for signage (1 request, 500 units), and balloons (1 request, 200 units).
+- **Recommended Action:** Evaluate adding high-fit paper and signage SKUs (A3 paper and signage cardboard) to the catalog or establishing drop-ship partnerships, while setting clear sourcing guidelines or referral partners for non-core event supplies (tickets, balloons).
+- **Expected Impact:** Captures incremental adjacent paper demand (e.g., A3 paper, signage cardboard) through asset-light sourcing without tying up working capital in slow-moving novelty inventory.
 
-### 5. [MEDIUM] Standardize Packaging Units and Streamline Substitution Approvals (`operations`)
-- **Evidence:** 6 unfulfilled line occurrences stem from preventable intake and approval friction rather than stock or supplier limits: 2 lines flagged `ambiguous unit` and 4 lines stalled under `needs approval` for material substitutions (out of 26 total unfulfilled line occurrences alongside 16 `deadline missed` and 4 `unavailable`).
-- **Recommended Action:** Publish explicit SKU packaging/unit-of-measure specs (sheets vs. reams vs. packs) in the order intake workflow to trigger automatic clarification at quote time, and introduce pre-approved equivalent substitution options (e.g., GSM/finish equivalents) so customers can approve substitutions within the initial quote response.
-- **Expected Impact:** Reduces avoidable order-cycle delays across 6 of 26 unfulfilled line items (~23% of unfulfilled line counts), accelerating quote-to-cash conversion and improving customer experience without requiring incremental inventory capital.
+### 5. [MEDIUM] Streamline Packaging-Unit Intake and Substitution Approval Workflows (`operations`)
+- **Evidence:** Seven of 27 unfulfilled lines (25.9%) stem from quoting and approval friction rather than stock or lead time. Strictly within 'needs approval' (5 lines, 2,400 units): Paper cups (1 request, 1,000 units), Cardstock (1 request, 500 units), Paper plates (1 request, 500 units), Large poster paper (24x36 inches) (1 request, 300 units), and Poster paper (1 request, 100 units). Strictly within 'ambiguous unit' (2 lines, 550 units): Standard copy paper (1 request, 500 units) and Envelopes (1 request, 50 units).
+- **Recommended Action:** Standardize intake forms to require explicit packaging units (sheets, reams, boxes, or cases) on every line item—especially for frequently ambiguous SKUs—and deploy streamlined, one-click customer approval prompts for material substitutions and size clarifications before delivery deadlines tighten.
+- **Expected Impact:** Eliminates avoidable back-and-forth on 7 of 27 unfulfilled lines, accelerates quote-to-order conversion, and lowers the share of Partially Fulfilled orders (currently 9 of 20 requests).

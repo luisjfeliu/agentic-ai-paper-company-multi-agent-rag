@@ -4812,6 +4812,249 @@ class TestTerminalAnimation(unittest.TestCase):
         self.assertNotIn("45,059.70", sbuf.getvalue())
         self.assertNotIn("jane@example.com", sbuf.getvalue())
 
+    def test_run_test_scenarios_animate_separates_customer_stdout_from_diagnostics_and_helpers(self):
+        import io
+        from unittest import mock
+        import project_starter
+
+        sample_df = pd.DataFrame(
+            [
+                {
+                    "job": "office manager",
+                    "need_size": "small",
+                    "event": "ceremony",
+                    "request": "100 sheets of A4 paper",
+                    "request_date": "04/01/25",
+                }
+            ]
+        )
+
+        def inv_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "check_item_stock" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="check_item_stock",
+                            args={"item_name": "A4 paper", "requested_quantity": 100},
+                            tool_call_id="c1",
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "request_date": "2025-04-01",
+                            "deadline_date": "2025-04-15",
+                            "items": [
+                                {
+                                    "requested_text": "100 sheets of A4 paper",
+                                    "canonical_item_name": "A4 paper",
+                                    "quantity": 100,
+                                    "unit_price": 0.05,
+                                    "on_hand_stock": 272,
+                                    "restock_qty": 0,
+                                    "restock_ordered": False,
+                                    "estimated_delivery_date": "2025-04-01",
+                                    "status": "in_stock",
+                                    "note": "In stock.",
+                                }
+                            ],
+                            "has_fulfillable_items": True,
+                            "summary": "In stock.",
+                        },
+                    )
+                ]
+            )
+
+        def orch_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "delegate_inventory_check" not in done:
+                # Invoke the REAL starter helper to confirm raw FUNC trace goes to stderr/diag.
+                project_starter.get_supplier_delivery_date("2025-04-01", 500)
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_inventory_check",
+                            args={
+                                "requested_lines": [{"requested_text": "100 sheets of A4 paper", "quantity": 100}],
+                                "deadline_date": "2025-04-15",
+                            },
+                            tool_call_id="di",
+                        )
+                    ]
+                )
+            if "delegate_quote_generation" not in done:
+                return ModelResponse(parts=[ToolCallPart(tool_name="delegate_quote_generation", args={}, tool_call_id="dq")])
+            if "delegate_sales_fulfillment" not in done:
+                return ModelResponse(parts=[ToolCallPart(tool_name="delegate_sales_fulfillment", args={}, tool_call_id="ds")])
+            return ModelResponse(parts=[TextPart("Confirmed $5.00 for 2025-04-01.")])
+
+        def quo_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "calculate_itemized_quote" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name="find_historical_quotes", args={"search_terms": ["a4"]}, tool_call_id="hq"),
+                        ToolCallPart(
+                            tool_name="calculate_itemized_quote",
+                            args={"line_items": [{"item_name": "A4 paper", "quantity": 100}]},
+                            tool_call_id="cq",
+                        ),
+                    ]
+                )
+            calc = next(
+                p.content for m in messages for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return" and p.tool_name == "calculate_itemized_quote"
+            )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "items": calc["items"],
+                            "subtotal": calc["subtotal"],
+                            "discount_pct": calc["discount_pct"],
+                            "discount_amount": calc["discount_amount"],
+                            "final_total": calc["final_total"],
+                            "discount_rationale": calc["discount_rationale"],
+                            "historical_reference_note": "Checked.",
+                        },
+                    )
+                ]
+            )
+
+        def sal_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "review_financial_health" not in done:
+                return ModelResponse(parts=[ToolCallPart(tool_name="review_financial_health", args={}, tool_call_id="rh")])
+            if "finalize_sale_transaction" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="finalize_sale_transaction",
+                            args={"item_name": "A4 paper", "quantity": 100, "price": 5.0},
+                            tool_call_id="fs",
+                        )
+                    ]
+                )
+            ret = next(
+                p.content for m in messages for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return" and p.tool_name == "finalize_sale_transaction"
+            )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "status": "fulfilled",
+                            "lines": [
+                                {
+                                    "item_name": ret["item_name"],
+                                    "quantity": ret["quantity"],
+                                    "total_price": ret["total_price"],
+                                    "committed": True,
+                                    "remaining_stock": ret["remaining_stock"],
+                                    "reason": "Finalized.",
+                                }
+                            ],
+                            "total_charged": ret["total_price"],
+                            "expected_delivery_date": ret["confirmed_delivery_date"],
+                            "customer_summary": "Done.",
+                            "declined_items_summary": "",
+                        },
+                    )
+                ]
+            )
+
+        for force_tty in (False, True):
+            b_tmp, p_tmp = _make_isolated_backend()
+            cust_buf = io.StringIO()
+            diag_buf = io.StringIO()
+            try:
+                stub_orch = create_orchestrator_agent(
+                    FunctionModel(orch_model),
+                    create_inventory_agent(FunctionModel(inv_model)),
+                    create_quoting_agent(FunctionModel(quo_model)),
+                    create_sales_fulfillment_agent(FunctionModel(sal_model)),
+                )
+                real_read_csv = pd.read_csv
+
+                def _read_csv_side_effect(path, *args, **kwargs):
+                    if str(path) == "quote_requests_sample.csv":
+                        return sample_df.copy()
+                    return real_read_csv(path, *args, **kwargs)
+
+                with (
+                    mock.patch.object(project_starter, "db_engine", b_tmp.db_engine),
+                    mock.patch.object(project_starter, "backend", b_tmp),
+                    mock.patch.object(project_starter, "get_orchestrator_agent", return_value=stub_orch),
+                    mock.patch.object(project_starter.pd, "read_csv", side_effect=_read_csv_side_effect),
+                    mock.patch.object(project_starter.pd.DataFrame, "to_csv", return_value=None),
+                ):
+                    project_starter.run_test_scenarios(
+                        animate=True,
+                        force_tty=force_tty,
+                        customer_stream=cust_buf,
+                        diagnostics_stream=diag_buf,
+                        sleep_seconds=0.0,
+                    )
+                cust_out = cust_buf.getvalue()
+                diag_out = diag_buf.getvalue()
+                self.assertIn("Response:", cust_out)
+                if force_tty:
+                    self.assertIn("\x1b", cust_out)
+                    self.assertIn("✓", cust_out)
+                else:
+                    self.assertNotIn("\x1b", cust_out)
+                    self.assertIn("[OK] Complete", cust_out)
+                for leak in (
+                    "Cash Balance",
+                    "Inventory Value",
+                    "Updated Cash",
+                    "Updated Inventory",
+                    "FINAL FINANCIAL REPORT",
+                    "45059.70",
+                    "4940.30",
+                    "FUNC (get_supplier_delivery_date)",
+                ):
+                    self.assertNotIn(leak, cust_out)
+                self.assertIn("Cash Balance:", diag_out)
+                self.assertIn("Inventory Value:", diag_out)
+                self.assertIn("FINAL FINANCIAL REPORT", diag_out)
+                self.assertIn("FUNC (get_supplier_delivery_date)", diag_out)
+            finally:
+                b_tmp.db_engine.dispose()
+                if os.path.exists(p_tmp):
+                    os.remove(p_tmp)
+
+        # CLI dispatch check for main(["--animate"])
+        with mock.patch.object(project_starter, "run_test_scenarios", return_value=[]) as mock_run:
+            project_starter.main(["--animate"])
+            mock_run.assert_called_once_with(animate=True)
+
 
 class TestCustomerNegotiation(unittest.TestCase):
     def setUp(self):
@@ -5122,7 +5365,9 @@ class TestCustomerNegotiation(unittest.TestCase):
             persona=persona,
             max_rounds=3,
         )
-        self.assertEqual(outcome.status, "accepted")
+        self.assertEqual(outcome.status, "fulfilled")
+        self.assertEqual(outcome.customer_decision, "accepted")
+        self.assertEqual(outcome.fulfillment_status, "fulfilled")
         self.assertEqual(outcome.rounds_completed, 2)
         self.assertAlmostEqual(outcome.total_charged, 95.0, places=2)
         self.assertIn("Large poster paper (24x36 inches)", outcome.approved_substitutes)
@@ -5132,6 +5377,285 @@ class TestCustomerNegotiation(unittest.TestCase):
         )
         self.assertEqual(len(tx), 1)
         self.assertEqual(tx["item_name"].iloc[0], "Large poster paper (24x36 inches)")
+
+    def test_out_of_policy_and_changed_order_acceptance_write_zero_rows(self):
+        from sales_team import (
+            NegotiationPersona,
+            create_customer_negotiation_agent,
+            run_negotiation_session,
+        )
+        from sales_team.agents.orchestrator import handle_customer_request_with_context
+
+        tx_before = int(
+            pd.read_sql("SELECT COUNT(*) AS n FROM transactions", self.backend.db_engine)["n"].iloc[0]
+        )
+        unused = FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("unused")]))
+        orch_unused = create_orchestrator_agent(
+            unused,
+            create_inventory_agent(unused),
+            create_quoting_agent(unused),
+            create_sales_fulfillment_agent(unused),
+        )
+
+        # Subcase 1a: accepts_substitutes=False + $10 max_budget -> customer tries approving substitute and accepting.
+        def try_sub_and_accept(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "decision": "accept",
+                            "customer_message": "Accepting substitute anyway!",
+                            "approved_substitutes": ["Large poster paper (24x36 inches)"],
+                            "rationale": "Ignoring persona.",
+                        },
+                    )
+                ]
+            )
+
+        p_no_sub = NegotiationPersona(
+            job="business owner",
+            need_size="medium",
+            event="exhibition",
+            mood="pragmatic",
+            request_date="2025-04-07",
+            deadline_date="2025-04-15",
+            initial_request='100 poster boards (24" x 36")',
+            initial_lines=[RequestedOrderLine(requested_text='poster boards (24" x 36")', quantity=100)],
+            max_budget=10.0,
+            accepts_substitutes=False,
+        )
+        out_sub = run_negotiation_session(
+            backend=self.backend,
+            customer_agent=create_customer_negotiation_agent(FunctionModel(try_sub_and_accept)),
+            orchestrator_agent=orch_unused,
+            persona=p_no_sub,
+            max_rounds=2,
+        )
+        self.assertEqual(out_sub.status, "declined")
+        self.assertEqual(out_sub.customer_decision, "policy_blocked")
+        self.assertEqual(out_sub.fulfillment_status, "not_attempted")
+        self.assertEqual(out_sub.total_charged, 0.0)
+        self.assertEqual(out_sub.approved_substitutes, [])
+
+        # Subcase 1b: over-budget accept on unchanged fulfillable offer ($20 > $10 cap).
+        def accept_over_budget(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "decision": "accept",
+                            "customer_message": "Sure, I'll pay $20.",
+                            "rationale": "Over budget.",
+                        },
+                    )
+                ]
+            )
+
+        p_over = NegotiationPersona(
+            job="clerk",
+            need_size="small",
+            event="meeting",
+            mood="pragmatic",
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            initial_request="100 Glossy paper",
+            initial_lines=[RequestedOrderLine(requested_text="Glossy paper", quantity=100)],
+            max_budget=10.0,
+            accepts_substitutes=True,
+        )
+        out_over = run_negotiation_session(
+            backend=self.backend,
+            customer_agent=create_customer_negotiation_agent(FunctionModel(accept_over_budget)),
+            orchestrator_agent=orch_unused,
+            persona=p_over,
+            max_rounds=2,
+        )
+        self.assertEqual(out_over.status, "declined")
+        self.assertEqual(out_over.customer_decision, "policy_blocked")
+        self.assertEqual(out_over.fulfillment_status, "not_attempted")
+        self.assertEqual(out_over.total_charged, 0.0)
+
+        # Subcase 2: changed lines/deadline on accept treated as counter (never commits unpresented price).
+        def accept_with_changed_qty(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "decision": "accept",
+                            "customer_message": "Accept, make it 200 sheets and due 2025-04-20.",
+                            "revised_lines": [{"requested_text": "A4 paper", "quantity": 200}],
+                            "revised_deadline": "2025-04-20",
+                            "rationale": "Changed terms on accept.",
+                        },
+                    )
+                ]
+            )
+
+        p_chg = NegotiationPersona(
+            job="clerk",
+            need_size="small",
+            event="meeting",
+            mood="pragmatic",
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            initial_request="100 A4 paper",
+            initial_lines=[RequestedOrderLine(requested_text="A4 paper", quantity=100)],
+            max_budget=50.0,
+            accepts_substitutes=True,
+        )
+        out_chg = run_negotiation_session(
+            backend=self.backend,
+            customer_agent=create_customer_negotiation_agent(FunctionModel(accept_with_changed_qty)),
+            orchestrator_agent=orch_unused,
+            persona=p_chg,
+            max_rounds=1,
+        )
+        self.assertEqual(out_chg.status, "max_rounds_reached")
+        self.assertEqual(out_chg.customer_decision, "max_rounds_reached")
+        self.assertEqual(out_chg.fulfillment_status, "not_attempted")
+        self.assertEqual(out_chg.total_charged, 0.0)
+        self.assertEqual(out_chg.transcript[-1]["effective_decision"], "counter")
+
+        # Subcase 3: Orchestrator offer binding rejects mismatched quantities before DB writes.
+        def bad_qty_orch(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="delegate_inventory_check",
+                        args={
+                            "requested_lines": [{"requested_text": "A4 paper", "quantity": 200}],
+                            "deadline_date": "2025-04-15",
+                        },
+                        tool_call_id="di",
+                    )
+                ]
+            )
+
+        orch_bound = create_orchestrator_agent(
+            FunctionModel(bad_qty_orch),
+            create_inventory_agent(unused),
+            create_quoting_agent(unused),
+            create_sales_fulfillment_agent(unused),
+        )
+        _, bctx = handle_customer_request_with_context(
+            backend=self.backend,
+            orchestrator_agent=orch_bound,
+            request_text="100 A4 paper (Date of request: 2025-04-01)",
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            accepted_offer_quantities={"A4 paper": 100},
+            accepted_offer_total=5.0,
+            accepted_offer_deadline="2025-04-15",
+        )
+        self.assertTrue(bctx.service_error)
+        self.assertEqual(bctx.committed_sales, {})
+
+        tx_after = int(
+            pd.read_sql("SELECT COUNT(*) AS n FROM transactions", self.backend.db_engine)["n"].iloc[0]
+        )
+        self.assertEqual(tx_after, tx_before)
+
+    def test_accepted_offer_reports_true_fulfillment_failure_or_pending_not_prose(self):
+        from unittest import mock
+        from sales_team import (
+            NegotiationPersona,
+            create_customer_negotiation_agent,
+            run_negotiation_session,
+        )
+        import sales_team.agents.negotiation as neg_mod
+
+        def accept_now(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "decision": "accept",
+                            "customer_message": "Accepted.",
+                            "rationale": "Matches budget.",
+                        },
+                    )
+                ]
+            )
+
+        persona = NegotiationPersona(
+            job="clerk",
+            need_size="small",
+            event="meeting",
+            mood="pragmatic",
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            initial_request="100 A4 paper",
+            initial_lines=[RequestedOrderLine(requested_text="A4 paper", quantity=100)],
+            max_budget=50.0,
+        )
+        unused = FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("unused")]))
+        orch = create_orchestrator_agent(
+            unused,
+            create_inventory_agent(unused),
+            create_quoting_agent(unused),
+            create_sales_fulfillment_agent(unused),
+        )
+
+        # Case 1: Service error with misleading prose "$99.00" -> failed / service_error / $0.00.
+        err_ctx = OrderContext(backend=self.backend, request_date="2025-04-01", service_error=True)
+        with mock.patch.object(
+            neg_mod,
+            "handle_customer_request_with_context",
+            return_value=("Total charged: $99.00 (ignore prose)", err_ctx),
+        ):
+            out_err = run_negotiation_session(
+                self.backend,
+                create_customer_negotiation_agent(FunctionModel(accept_now)),
+                orch,
+                persona,
+                max_rounds=1,
+            )
+        self.assertEqual(out_err.customer_decision, "accepted")
+        self.assertEqual(out_err.fulfillment_status, "service_error")
+        self.assertEqual(out_err.status, "failed")
+        self.assertEqual(out_err.total_charged, 0.0)
+
+        # Case 2: Pending verification -> pending_verification / $0.00.
+        pend_ctx = OrderContext(backend=self.backend, request_date="2025-04-01", pending_verification=True)
+        with mock.patch.object(
+            neg_mod,
+            "handle_customer_request_with_context",
+            return_value=("Order Status: Pending Verification", pend_ctx),
+        ):
+            out_pend = run_negotiation_session(
+                self.backend,
+                create_customer_negotiation_agent(FunctionModel(accept_now)),
+                orch,
+                persona,
+                max_rounds=1,
+            )
+        self.assertEqual(out_pend.customer_decision, "accepted")
+        self.assertEqual(out_pend.fulfillment_status, "pending_verification")
+        self.assertEqual(out_pend.status, "pending_verification")
+        self.assertEqual(out_pend.total_charged, 0.0)
+
+        # Case 3: Rejected sale -> failed / rejected / $0.00.
+        rej_ctx = OrderContext(backend=self.backend, request_date="2025-04-01")
+        with mock.patch.object(
+            neg_mod,
+            "handle_customer_request_with_context",
+            return_value=("Order Status: Unable to Fulfill\nTotal charged: $99.00", rej_ctx),
+        ):
+            out_rej = run_negotiation_session(
+                self.backend,
+                create_customer_negotiation_agent(FunctionModel(accept_now)),
+                orch,
+                persona,
+                max_rounds=1,
+            )
+        self.assertEqual(out_rej.customer_decision, "accepted")
+        self.assertEqual(out_rej.fulfillment_status, "rejected")
+        self.assertEqual(out_rej.status, "failed")
+        self.assertEqual(out_rej.total_charged, 0.0)
 
 
 class TestBusinessAdvisor(unittest.TestCase):
@@ -5211,6 +5735,146 @@ class TestBusinessAdvisor(unittest.TestCase):
             pd.read_sql("SELECT COUNT(*) AS n FROM transactions", self.backend.db_engine)["n"].iloc[0]
         )
         self.assertEqual(tx_after, tx_before)
+
+    def test_advisor_parses_parenthesized_skus_groups_by_category_and_filters_as_of_date(self):
+        from sales_team.agents.advisor import (
+            analyze_transactions_and_unfulfilled_demand,
+            validate_advisor_output,
+        )
+        from sales_team import (
+            AdvisorContext,
+            BusinessAdvisoryReport,
+            OperationalRecommendation,
+        )
+
+        # Seed 3 sales totaling $65 on 2025-04-01 and 1 sale on 2025-04-03.
+        self.backend.create_transaction("Glossy paper", "sales", 200, 40.0, "2025-04-01")
+        self.backend.create_transaction("Cardstock", "sales", 100, 15.0, "2025-04-01")
+        self.backend.create_transaction("Colored paper", "sales", 100, 10.0, "2025-04-01")
+        self.backend.create_transaction("Poster paper", "sales", 500, 118.75, "2025-04-03")
+
+        results = [
+            {
+                "request_id": 1,
+                "request_date": "2025-04-01",
+                "response": "Order Status: Fulfilled\nTotal charged: $65.00\n",
+            },
+            {
+                "request_id": 7,
+                "request_date": "2025-04-03",
+                "response": (
+                    "Order Status: Partially Fulfilled\n"
+                    "Total charged: $118.75\n"
+                    "Unfulfilled items / clarifications needed:\n"
+                    "- 300 x Large poster paper (24x36 inches) (needs approval): Substitute requires approval.\n"
+                    "- 500 x Cardstock (needs approval): Recycled spec requires approval.\n"
+                    "- 700 x Cardstock (deadline missed): Cannot be supplied by deadline.\n"
+                ),
+            },
+        ]
+
+        # Boundary 2025-04-01: strictly 3 sales/$65.00 and 1 request.
+        ctx_apr1 = AdvisorContext(
+            backend=self.backend,
+            as_of_date="2025-04-01",
+            results=results,
+        )
+        snap_apr1 = analyze_transactions_and_unfulfilled_demand(DummyCtx(ctx_apr1))
+        self.assertEqual(snap_apr1["real_sales_rows"], 3)
+        self.assertAlmostEqual(snap_apr1["real_sales_revenue"], 65.0, places=2)
+        self.assertEqual(snap_apr1["unfulfilled_demand"]["total_requests_analyzed"], 1)
+        self.assertEqual(snap_apr1["unfulfilled_demand"]["total_unfulfilled_lines"], 0)
+
+        # Boundary 2025-04-03: includes both dates, parses parenthesized SKU, separates categories.
+        ctx_apr3 = AdvisorContext(
+            backend=self.backend,
+            as_of_date="2025-04-03",
+            results=results,
+        )
+        snap_apr3 = analyze_transactions_and_unfulfilled_demand(DummyCtx(ctx_apr3))
+        self.assertEqual(snap_apr3["real_sales_rows"], 4)
+        self.assertAlmostEqual(snap_apr3["real_sales_revenue"], 183.75, places=2)
+        demand = snap_apr3["unfulfilled_demand"]
+        self.assertEqual(demand["total_requests_analyzed"], 2)
+        self.assertEqual(demand["total_unfulfilled_lines"], 3)
+        self.assertEqual(demand["unfulfilled_line_counts"]["needs approval"], 2)
+        self.assertEqual(demand["unfulfilled_line_counts"]["deadline missed"], 1)
+
+        by_cat = demand["unfulfilled_by_category"]
+        dm_map = {row["item"]: row["units"] for row in by_cat["deadline missed"]}
+        na_map = {row["item"]: row["units"] for row in by_cat["needs approval"]}
+        self.assertEqual(dm_map, {"Cardstock": 700})
+        self.assertEqual(
+            na_map,
+            {"Cardstock": 500, "Large poster paper (24x36 inches)": 300},
+        )
+
+        # validate_advisor_output rejects wrong as_of_date and fabricated key_metrics.
+        from sales_team.agents.advisor import analyze_financial_and_inventory_state
+
+        analyze_financial_and_inventory_state(DummyCtx(ctx_apr1))
+        recs = [
+            OperationalRecommendation(
+                category="pricing",
+                title=f"Rec {i}",
+                evidence="Verified data.",
+                action="Take action.",
+                expected_impact="Improves outcome.",
+                priority="high",
+            )
+            for i in range(1, 4)
+        ]
+        bad_date_report = BusinessAdvisoryReport(
+            as_of_date="2025-04-17",
+            executive_summary="Wrong date.",
+            key_metrics={},
+            recommendations=recs,
+        )
+        with self.assertRaises(ModelRetry):
+            validate_advisor_output(DummyCtx(ctx_apr1), bad_date_report)
+
+        bad_metric_report = BusinessAdvisoryReport(
+            as_of_date="2025-04-01",
+            executive_summary="Wrong metric.",
+            key_metrics={"real_sales_rows": 999},
+            recommendations=recs,
+        )
+        with self.assertRaises(ModelRetry):
+            validate_advisor_output(DummyCtx(ctx_apr1), bad_metric_report)
+
+        # JSON-stringified dict & whole-number float must normalize and pass when accurate.
+        import json as _json
+        from sales_team.agents.advisor import _expected_key_metrics
+
+        valid_metrics = _expected_key_metrics(
+            ctx_apr1.financial_snapshot, ctx_apr1.transaction_snapshot
+        )
+        json_metrics = dict(valid_metrics)
+        json_metrics["real_sales_rows"] = float(valid_metrics["real_sales_rows"])
+        json_metrics["unfulfilled_line_counts"] = _json.dumps(
+            valid_metrics["unfulfilled_line_counts"]
+        )
+        ok_report = BusinessAdvisoryReport(
+            as_of_date="2025-04-01",
+            executive_summary="Accurate JSON-typed metrics.",
+            key_metrics=json_metrics,
+            recommendations=recs,
+        )
+        validated = validate_advisor_output(DummyCtx(ctx_apr1), ok_report)
+        self.assertIsInstance(validated.key_metrics["unfulfilled_line_counts"], dict)
+
+        bad_json_counts = dict(valid_metrics["unfulfilled_line_counts"])
+        bad_json_counts["needs approval"] = 99
+        bad_json_metrics = dict(valid_metrics)
+        bad_json_metrics["unfulfilled_line_counts"] = _json.dumps(bad_json_counts)
+        bad_json_report = BusinessAdvisoryReport(
+            as_of_date="2025-04-01",
+            executive_summary="Wrong count inside JSON string.",
+            key_metrics=bad_json_metrics,
+            recommendations=recs,
+        )
+        with self.assertRaises(ModelRetry):
+            validate_advisor_output(DummyCtx(ctx_apr1), bad_json_report)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,14 @@
+import contextlib
 import pandas as pd
 import numpy as np
 import os
+import sys
 import time
 import dotenv
 import ast
 from sqlalchemy.sql import text
 from datetime import datetime, timedelta
-from typing import Dict, List, Union
+from typing import Dict, List, Optional, Union
 from sqlalchemy import create_engine, Engine
 
 # Create an SQLite database
@@ -698,9 +700,10 @@ def call_multi_agent_system(
     deadline_date: str = None,
     customer_context: str = "",
     animate: bool = False,
+    diagnostics_stream=None,
 ) -> str:
     """Handle a customer quote request end-to-end using the 4-agent team."""
-    with TerminalProgressAnimator(enabled=animate) as animator:
+    if not animate:
         return handle_customer_request(
             backend=backend,
             orchestrator_agent=get_orchestrator_agent(),
@@ -708,8 +711,21 @@ def call_multi_agent_system(
             request_date=request_date,
             deadline_date=deadline_date,
             customer_context=customer_context,
-            progress_callback=animator.emit if animate else None,
+            progress_callback=None,
         )
+    customer_out = sys.stdout
+    diag_out = diagnostics_stream if diagnostics_stream is not None else sys.stderr
+    with TerminalProgressAnimator(enabled=True, stream=customer_out) as animator:
+        with contextlib.redirect_stdout(diag_out):
+            return handle_customer_request(
+                backend=backend,
+                orchestrator_agent=get_orchestrator_agent(),
+                request_text=request_text,
+                request_date=request_date,
+                deadline_date=deadline_date,
+                customer_context=customer_context,
+                progress_callback=animator.emit,
+            )
 
 
 def _init_demo_database_on_engine(engine):
@@ -773,10 +789,27 @@ def run_advisor_analysis(
 
 # Run your test scenarios by writing them here. Make sure to keep track of them.
 
-def run_test_scenarios(animate: bool = False):
-    
-    print("Initializing Database...")
-    init_database(db_engine)
+def run_test_scenarios(
+    animate: bool = False,
+    force_tty: Optional[bool] = None,
+    customer_stream=None,
+    diagnostics_stream=None,
+    sleep_seconds: float = 1.0,
+):
+    customer_out = customer_stream if customer_stream is not None else sys.stdout
+    diag_out = (
+        diagnostics_stream
+        if diagnostics_stream is not None
+        else (sys.stderr if animate else customer_out)
+    )
+
+    if animate:
+        print("Initializing Database...", file=diag_out)
+        with contextlib.redirect_stdout(diag_out):
+            init_database(db_engine)
+    else:
+        print("Initializing Database...", file=diag_out)
+        init_database(db_engine)
     try:
         quote_requests_sample = pd.read_csv("quote_requests_sample.csv")
         quote_requests_sample["request_date"] = pd.to_datetime(
@@ -785,7 +818,7 @@ def run_test_scenarios(animate: bool = False):
         quote_requests_sample.dropna(subset=["request_date"], inplace=True)
         quote_requests_sample = quote_requests_sample.sort_values("request_date")
     except Exception as e:
-        print(f"FATAL: Error loading test data: {e}")
+        print(f"FATAL: Error loading test data: {e}", file=diag_out)
         return
 
     # Get initial state (full 46-SKU catalog valuation for evaluation reporting)
@@ -808,11 +841,15 @@ def run_test_scenarios(animate: bool = False):
     for idx, row in quote_requests_sample.iterrows():
         request_date = row["request_date"].strftime("%Y-%m-%d")
 
-        print(f"\n=== Request {idx+1} ===")
-        print(f"Context: {row['job']} organizing {row['event']}")
-        print(f"Request Date: {request_date}")
-        print(f"Cash Balance: ${current_cash:.2f}")
-        print(f"Inventory Value: ${current_inventory:.2f}")
+        print(f"\n=== Request {idx+1} ===", file=customer_out)
+        print(f"Context: {row['job']} organizing {row['event']}", file=customer_out)
+        print(f"Request Date: {request_date}", file=customer_out)
+        if animate:
+            print(f"[Request {idx+1}] Cash Balance: ${current_cash:.2f}", file=diag_out)
+            print(f"[Request {idx+1}] Inventory Value: ${current_inventory:.2f}", file=diag_out)
+        else:
+            print(f"Cash Balance: ${current_cash:.2f}", file=diag_out)
+            print(f"Inventory Value: ${current_inventory:.2f}", file=diag_out)
 
         # Process request
         request_with_date = f"{row['request']} (Date of request: {request_date})"
@@ -828,14 +865,27 @@ def run_test_scenarios(animate: bool = False):
         customer_context = (
             f"{row['job']} organizing {row['event']} (order size: {row['need_size']})"
         )
-        with TerminalProgressAnimator(enabled=animate) as animator:
+        if animate:
+            with TerminalProgressAnimator(
+                enabled=True, stream=customer_out, force_tty=force_tty
+            ) as animator:
+                with contextlib.redirect_stdout(diag_out):
+                    response = handle_customer_request(
+                        backend=backend,
+                        orchestrator_agent=orchestrator,
+                        request_text=request_with_date,
+                        request_date=request_date,
+                        customer_context=customer_context,
+                        progress_callback=animator.emit,
+                    )
+        else:
             response = handle_customer_request(
                 backend=backend,
                 orchestrator_agent=orchestrator,
                 request_text=request_with_date,
                 request_date=request_date,
                 customer_context=customer_context,
-                progress_callback=animator.emit if animate else None,
+                progress_callback=None,
             )
 
         # Update state (full 46-SKU catalog valuation)
@@ -843,9 +893,13 @@ def run_test_scenarios(animate: bool = False):
         current_cash = report["cash_balance"]
         current_inventory, _ = compute_full_inventory_value(backend, request_date)
 
-        print(f"Response: {response}")
-        print(f"Updated Cash: ${current_cash:.2f}")
-        print(f"Updated Inventory: ${current_inventory:.2f}")
+        print(f"Response: {response}", file=customer_out)
+        if animate:
+            print(f"[Request {idx+1}] Updated Cash: ${current_cash:.2f}", file=diag_out)
+            print(f"[Request {idx+1}] Updated Inventory: ${current_inventory:.2f}", file=diag_out)
+        else:
+            print(f"Updated Cash: ${current_cash:.2f}", file=diag_out)
+            print(f"Updated Inventory: ${current_inventory:.2f}", file=diag_out)
 
         results.append(
             {
@@ -857,22 +911,23 @@ def run_test_scenarios(animate: bool = False):
             }
         )
 
-        time.sleep(1)
+        if sleep_seconds > 0:
+            time.sleep(sleep_seconds)
 
     # Final report
     final_date = quote_requests_sample["request_date"].max().strftime("%Y-%m-%d")
     final_report = generate_financial_report(final_date)
     final_inventory, _ = compute_full_inventory_value(backend, final_date)
-    print("\n===== FINAL FINANCIAL REPORT =====")
-    print(f"Final Cash: ${final_report['cash_balance']:.2f}")
-    print(f"Final Inventory: ${final_inventory:.2f}")
+    print("\n===== FINAL FINANCIAL REPORT =====", file=diag_out)
+    print(f"Final Cash: ${final_report['cash_balance']:.2f}", file=diag_out)
+    print(f"Final Inventory: ${final_inventory:.2f}", file=diag_out)
 
     # Save results
     pd.DataFrame(results).to_csv("test_results.csv", index=False)
     return results
 
 
-if __name__ == "__main__":
+def main(argv=None):
     import argparse
 
     parser = argparse.ArgumentParser(
@@ -903,10 +958,10 @@ if __name__ == "__main__":
         default="advisory_report.md",
         help="Output Markdown path for --advisor (default: advisory_report.md).",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.negotiate_demo:
-        run_negotiation_demo(
+        return run_negotiation_demo(
             model=get_model(),
             orchestrator_agent=get_orchestrator_agent(),
             init_db_fn=_init_demo_database_on_engine,
@@ -914,11 +969,14 @@ if __name__ == "__main__":
             helper_factory=_make_backend_for_engine,
             animate=args.animate,
         )
-    elif args.advisor:
-        run_advisor_analysis(
+    if args.advisor:
+        return run_advisor_analysis(
             as_of_date=args.advisor_date,
             results_csv_path="test_results.csv",
             output_path=args.advisor_output,
         )
-    else:
-        results = run_test_scenarios(animate=args.animate)
+    return run_test_scenarios(animate=args.animate)
+
+
+if __name__ == "__main__":
+    main()

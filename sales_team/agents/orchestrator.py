@@ -647,7 +647,11 @@ def create_orchestrator_agent(
                 "assessment": assessment.model_dump(),
             }
 
-        effective_deadline = _resolve_effective_deadline(ctx, deadline_date)
+        effective_deadline = (
+            ctx.deps.accepted_offer_deadline
+            if ctx.deps.accepted_offer_deadline is not None
+            else _resolve_effective_deadline(ctx, deadline_date)
+        )
         ctx.deps.deadline_date = effective_deadline
 
         catalog = ctx.deps.backend.catalog_by_name
@@ -692,6 +696,18 @@ def create_orchestrator_agent(
                         "requested_text": line.requested_text,
                         "quantity": int(line.quantity),
                     }
+                )
+
+        if ctx.deps.accepted_offer_quantities is not None:
+            if (
+                req_quantities != ctx.deps.accepted_offer_quantities
+                or ambig_quantities
+                or sub_quantities
+            ):
+                raise ModelRetry(
+                    "Delegated items must exactly match the accepted offer quantities "
+                    f"({ctx.deps.accepted_offer_quantities}) with no ambiguous units or "
+                    "unapproved substitutes."
                 )
 
         ctx.deps.requested_quantities = req_quantities
@@ -784,6 +800,26 @@ def create_orchestrator_agent(
                 ),
             }
 
+        if (
+            ctx.deps.accepted_offer_quantities is not None
+            and approved_quote != ctx.deps.accepted_offer_quantities
+        ):
+            ctx.deps.service_error = True
+            _emit_progress(
+                ctx.deps,
+                "quoting",
+                "error",
+                "Available items diverged from accepted offer",
+            )
+            return {
+                "quoted": False,
+                "service_error": True,
+                "reason": (
+                    "Available inventory diverged from accepted offer quantities; "
+                    "aborting before quoting or charging."
+                ),
+            }
+
         if ctx.deps.quote_proposal is not None:
             return {"quoted": True, "quote": ctx.deps.quote_proposal.model_dump()}
 
@@ -847,6 +883,55 @@ def create_orchestrator_agent(
             raise ModelRetry(
                 "Call delegate_quote_generation before delegate_sales_fulfillment."
             )
+        if ctx.deps.accepted_offer_quantities is not None:
+            approved_qty_map = {
+                k: int(v["quantity"])
+                for k, v in (ctx.deps.approved_sale_lines or {}).items()
+            }
+            if approved_qty_map != ctx.deps.accepted_offer_quantities:
+                ctx.deps.service_error = True
+                _emit_progress(
+                    ctx.deps,
+                    "sales",
+                    "error",
+                    "Order quantities diverged from accepted offer",
+                )
+                return {
+                    "fulfilled": False,
+                    "pending_verification": False,
+                    "service_error": True,
+                    "receipt": None,
+                    "reason": (
+                        "Quoted items diverged from accepted offer quantities; "
+                        "sale aborted before DB writes."
+                    ),
+                }
+        if (
+            ctx.deps.accepted_offer_total is not None
+            and ctx.deps.quote_proposal is not None
+            and abs(
+                round(float(ctx.deps.quote_proposal.final_total), 2)
+                - round(float(ctx.deps.accepted_offer_total), 2)
+            )
+            > 0.01
+        ):
+            ctx.deps.service_error = True
+            _emit_progress(
+                ctx.deps,
+                "sales",
+                "error",
+                "Order total diverged from accepted offer",
+            )
+            return {
+                "fulfilled": False,
+                "pending_verification": False,
+                "service_error": True,
+                "receipt": None,
+                "reason": (
+                    "Quoted total diverged from accepted offer total; "
+                    "sale aborted before DB writes."
+                ),
+            }
         if ctx.deps.pending_verification:
             return {
                 "fulfilled": False,
@@ -971,7 +1056,7 @@ def create_orchestrator_agent(
     return agent
 
 
-def handle_customer_request(
+def handle_customer_request_with_context(
     backend: PaperCompanyBackend,
     orchestrator_agent: Agent[OrderContext, str],
     request_text: str,
@@ -980,8 +1065,11 @@ def handle_customer_request(
     customer_context: str = "",
     progress_callback: Optional[Callable[[str, str, str], None]] = None,
     approved_substitutes: Optional[set[str]] = None,
-) -> str:
-    """Process one customer inquiry end-to-end and return a deterministic safe response."""
+    accepted_offer_quantities: Optional[Dict[str, int]] = None,
+    accepted_offer_total: Optional[float] = None,
+    accepted_offer_deadline: Optional[str] = None,
+) -> tuple[str, OrderContext]:
+    """Process one customer inquiry end-to-end and return ``(response, context)``."""
     raw_req_date = request_date or extract_request_date(request_text)
     if not raw_req_date:
         raise ValueError(
@@ -991,21 +1079,37 @@ def handle_customer_request(
 
     raw_deadline = deadline_date or extract_deadline_date(request_text)
     norm_deadline = normalize_date_str(raw_deadline) if raw_deadline else None
+    norm_accepted_dl = (
+        normalize_date_str(accepted_offer_deadline)
+        if accepted_offer_deadline is not None
+        else None
+    )
 
     ctx = OrderContext(
         backend=backend,
         request_date=norm_req_date,
-        deadline_date=norm_deadline,
+        deadline_date=norm_accepted_dl if norm_accepted_dl is not None else norm_deadline,
         customer_context=customer_context,
         approved_substitutes=(
             set(approved_substitutes) if approved_substitutes is not None else None
         ),
+        accepted_offer_quantities=(
+            dict(accepted_offer_quantities)
+            if accepted_offer_quantities is not None
+            else None
+        ),
+        accepted_offer_total=(
+            round(float(accepted_offer_total), 2)
+            if accepted_offer_total is not None
+            else None
+        ),
+        accepted_offer_deadline=norm_accepted_dl,
         progress_callback=progress_callback,
     )
     _emit_progress(ctx, "intake", "done", f"Request date {norm_req_date}")
     prompt = (
         f"Request Date: {norm_req_date}\n"
-        f"Extracted Delivery Deadline: {norm_deadline or 'None specified'}\n"
+        f"Extracted Delivery Deadline: {ctx.deadline_date or 'None specified'}\n"
         f"Customer Context: {customer_context or 'N/A'}\n"
         f"Customer Request:\n{request_text}"
     )
@@ -1042,4 +1146,34 @@ def handle_customer_request(
         _emit_progress(ctx, "complete", "done", "Response ready")
     else:
         _emit_progress(ctx, "complete", "done", "Order declined")
+    return response, ctx
+
+
+def handle_customer_request(
+    backend: PaperCompanyBackend,
+    orchestrator_agent: Agent[OrderContext, str],
+    request_text: str,
+    request_date: Optional[str] = None,
+    deadline_date: Optional[str] = None,
+    customer_context: str = "",
+    progress_callback: Optional[Callable[[str, str, str], None]] = None,
+    approved_substitutes: Optional[set[str]] = None,
+    accepted_offer_quantities: Optional[Dict[str, int]] = None,
+    accepted_offer_total: Optional[float] = None,
+    accepted_offer_deadline: Optional[str] = None,
+) -> str:
+    """Process one customer inquiry end-to-end and return a deterministic safe response."""
+    response, _ = handle_customer_request_with_context(
+        backend=backend,
+        orchestrator_agent=orchestrator_agent,
+        request_text=request_text,
+        request_date=request_date,
+        deadline_date=deadline_date,
+        customer_context=customer_context,
+        progress_callback=progress_callback,
+        approved_substitutes=approved_substitutes,
+        accepted_offer_quantities=accepted_offer_quantities,
+        accepted_offer_total=accepted_offer_total,
+        accepted_offer_deadline=accepted_offer_deadline,
+    )
     return response

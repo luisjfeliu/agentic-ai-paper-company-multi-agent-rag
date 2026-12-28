@@ -148,6 +148,9 @@ class OrderContext:
     substitution_approval_items: Optional[Dict[str, int]] = None
     substitution_reasons: Dict[str, str] = field(default_factory=dict)
     approved_substitutes: Optional[set[str]] = None
+    accepted_offer_quantities: Optional[Dict[str, int]] = None
+    accepted_offer_total: Optional[float] = None
+    accepted_offer_deadline: Optional[str] = None
     approved_quote_quantities: Optional[Dict[str, int]] = None
     approved_sale_lines: Optional[Dict[str, Dict[str, Any]]] = None
     inventory_assessment: Optional[InventoryAssessment] = None
@@ -205,7 +208,25 @@ class NegotiationOutcome(BaseModel):
 
     model_config = ConfigDict(allow_inf_nan=False)
 
-    status: Literal["accepted", "declined", "max_rounds_reached"]
+    status: Literal[
+        "fulfilled",
+        "partially_fulfilled",
+        "declined",
+        "max_rounds_reached",
+        "failed",
+        "pending_verification",
+    ]
+    customer_decision: Literal[
+        "accepted", "declined", "max_rounds_reached", "policy_blocked"
+    ] = "declined"
+    fulfillment_status: Literal[
+        "not_attempted",
+        "fulfilled",
+        "partially_fulfilled",
+        "rejected",
+        "pending_verification",
+        "service_error",
+    ] = "not_attempted"
     rounds_completed: int = Field(ge=0)
     transcript: List[Dict[str, Any]]
     final_response: str

@@ -1,5 +1,7 @@
 """Stand Out S13 Business Advisor Agent (Agent #5 of 5) — read-only analytics."""
 
+import json
+import math
 import os
 import re
 from typing import Any, Dict, List, Optional
@@ -33,7 +35,15 @@ Workflow:
    data-grounded `OperationalRecommendation` entries. Every `evidence` field MUST
    cite real SKU names, dollar amounts, unit counts, or request counts from tool
    outputs — avoid generic boilerplate.
-4. Copy `as_of_date` and `key_metrics` accurately from tool results.
+   When citing unfulfilled SKUs, take unit and request counts strictly per category
+   from `unfulfilled_by_category` (never combine `needs approval` or `ambiguous unit`
+   lines into `deadline missed`).
+4. Copy `as_of_date` and ALL required `key_metrics` fields verbatim from tool
+   results: `cash_balance`, `full_inventory_value`, `full_total_assets`,
+   `real_sales_rows`, `real_sales_units`, `real_sales_revenue`,
+   `total_discounts_given`, `post_seed_restock_rows`, `post_seed_restock_cost`,
+   `total_requests_analyzed`, `total_unfulfilled_lines`, and
+   `unfulfilled_line_counts`.
 """.strip()
 
 
@@ -95,15 +105,11 @@ def analyze_financial_and_inventory_state(
 def _parse_unfulfilled_demand(
     results: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Quantify statuses and unfulfilled line categories from evaluation results."""
+    """Quantify statuses and unfulfilled lines grouped by category AND SKU."""
     status_counts: Dict[str, int] = {}
-    category_counts: Dict[str, int] = {
-        "deadline missed": 0,
-        "unavailable": 0,
-        "ambiguous unit": 0,
-        "needs approval": 0,
-    }
-    item_mentions: Dict[str, Dict[str, int]] = {}
+    categories = ("deadline missed", "unavailable", "ambiguous unit", "needs approval")
+    category_counts: Dict[str, int] = {cat: 0 for cat in categories}
+    by_cat_item: Dict[str, Dict[str, Dict[str, int]]] = {cat: {} for cat in categories}
     total_charged = 0.0
     for row in results:
         resp = str(row.get("response", ""))
@@ -115,7 +121,7 @@ def _parse_unfulfilled_demand(
         if tm:
             total_charged += float(tm.group(1).replace(",", ""))
         for m in re.finditer(
-            r"^- ([0-9]+) x ([^()]+?)\s*\((deadline missed|unavailable|ambiguous unit|needs approval)\):",
+            r"^- ([0-9]+) x (.+?)\s*\((deadline missed|unavailable|ambiguous unit|needs approval)\):",
             resp,
             flags=re.MULTILINE,
         ):
@@ -123,37 +129,100 @@ def _parse_unfulfilled_demand(
             label = m.group(2).strip()
             cat = m.group(3).strip()
             category_counts[cat] = category_counts.get(cat, 0) + 1
-            entry = item_mentions.setdefault(label, {"requests": 0, "units": 0})
+            entry = by_cat_item[cat].setdefault(label, {"requests": 0, "units": 0})
             entry["requests"] += 1
             entry["units"] += qty
 
-    top_missed = sorted(
+    unfulfilled_by_category: Dict[str, List[Dict[str, Any]]] = {
+        cat: sorted(
+            (
+                {"item": item, "requests": v["requests"], "units": v["units"]}
+                for item, v in by_cat_item[cat].items()
+            ),
+            key=lambda x: (-x["units"], -x["requests"], x["item"]),
+        )
+        for cat in categories
+    }
+    top_by_cat_and_sku = sorted(
         (
-            {"item": k, "requests": v["requests"], "units": v["units"]}
-            for k, v in item_mentions.items()
+            {
+                "category": cat,
+                "item": item,
+                "requests": v["requests"],
+                "units": v["units"],
+            }
+            for cat in categories
+            for item, v in by_cat_item[cat].items()
         ),
-        key=lambda x: (-x["requests"], -x["units"], x["item"]),
-    )[:8]
+        key=lambda x: (-x["units"], -x["requests"], x["category"], x["item"]),
+    )[:12]
 
     return {
         "total_requests_analyzed": len(results),
         "status_counts": status_counts,
         "total_charged_in_results": round(total_charged, 2),
+        "total_unfulfilled_lines": sum(category_counts.values()),
         "unfulfilled_line_counts": category_counts,
-        "top_unfulfilled_items": top_missed,
+        "unfulfilled_by_category": unfulfilled_by_category,
+        "top_unfulfilled_by_category_and_sku": top_by_cat_and_sku,
     }
+
+
+def _expected_key_metrics(
+    fin: Dict[str, Any], tx: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Return canonical required ``key_metrics`` derived strictly from tool snapshots."""
+    demand = tx.get("unfulfilled_demand", {})
+    counts = dict(demand.get("unfulfilled_line_counts", {}))
+    return {
+        "cash_balance": fin.get("cash_balance"),
+        "full_inventory_value": fin.get("full_inventory_value"),
+        "full_total_assets": fin.get("full_total_assets"),
+        "real_sales_rows": tx.get("real_sales_rows"),
+        "real_sales_units": tx.get("real_sales_units"),
+        "real_sales_revenue": tx.get("real_sales_revenue"),
+        "total_discounts_given": tx.get("total_discounts_given"),
+        "post_seed_restock_rows": tx.get("post_seed_restock_rows"),
+        "post_seed_restock_cost": tx.get("post_seed_restock_cost"),
+        "total_requests_analyzed": demand.get("total_requests_analyzed"),
+        "total_unfulfilled_lines": demand.get("total_unfulfilled_lines"),
+        "unfulfilled_line_counts": counts,
+    }
+
+
+def _all_snapshot_metrics(
+    fin: Dict[str, Any], tx: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Return all recognized verified metrics across financial and transaction snapshots."""
+    demand = tx.get("unfulfilled_demand", {})
+    combined = {
+        "starter_inventory_value": fin.get("starter_inventory_value"),
+        "unseeded_inventory_value": fin.get("unseeded_inventory_value"),
+        "asset_change_vs_initial_50k": fin.get("asset_change_vs_initial_50k"),
+        "low_or_depleted_count": fin.get("low_or_depleted_count"),
+        "positive_stock_sku_count": fin.get("positive_stock_sku_count"),
+        "post_seed_restock_units": tx.get("post_seed_restock_units"),
+        "total_charged_in_results": demand.get("total_charged_in_results"),
+        "status_counts": demand.get("status_counts"),
+    }
+    combined.update(_expected_key_metrics(fin, tx))
+    return combined
 
 
 def analyze_transactions_and_unfulfilled_demand(
     ctx: RunContext[AdvisorContext],
 ) -> Dict[str, Any]:
-    """Read-only SQL analysis over ``transactions`` plus unfulfilled request summary."""
+    """Read-only SQL analysis over ``transactions`` plus unfulfilled demand as of date."""
     backend = ctx.deps.backend
+    as_of_date = normalize_date_str(ctx.deps.as_of_date)
     tx = pd.read_sql("SELECT * FROM transactions", backend.db_engine)
+    tx_dates = tx["transaction_date"].astype(str).str.slice(0, 10)
+    tx = tx[tx_dates <= as_of_date].copy()
+    filtered_dates = tx["transaction_date"].astype(str).str.slice(0, 10)
     real_sales = tx[(tx["transaction_type"] == "sales") & (tx["item_name"].notna())]
     post_seed_orders = tx[
         (tx["transaction_type"] == "stock_orders")
-        & (tx["transaction_date"] > "2025-01-01T23:59:59")
+        & (filtered_dates > "2025-01-01")
     ]
 
     catalog = backend.catalog_by_name
@@ -197,14 +266,24 @@ def analyze_transactions_and_unfulfilled_demand(
         )
     sku_rows.sort(key=lambda x: (-x["discount_given"], -x["sold_units"]))
 
-    results: List[Dict[str, Any]] = []
+    raw_results: List[Dict[str, Any]] = []
     if ctx.deps.results is not None:
-        results = list(ctx.deps.results)
+        raw_results = list(ctx.deps.results)
     elif ctx.deps.results_csv_path and os.path.exists(ctx.deps.results_csv_path):
-        results = pd.read_csv(ctx.deps.results_csv_path).to_dict(orient="records")
+        raw_results = pd.read_csv(ctx.deps.results_csv_path).to_dict(orient="records")
 
-    demand_summary = _parse_unfulfilled_demand(results)
+    filtered_results: List[Dict[str, Any]] = []
+    for row in raw_results:
+        raw_dt = row.get("request_date")
+        if raw_dt is None or pd.isna(raw_dt) or not str(raw_dt).strip():
+            filtered_results.append(row)
+            continue
+        if normalize_date_str(str(raw_dt)) <= as_of_date:
+            filtered_results.append(row)
+
+    demand_summary = _parse_unfulfilled_demand(filtered_results)
     snapshot = {
+        "as_of_date": as_of_date,
         "real_sales_rows": int(len(real_sales)),
         "real_sales_units": int(real_sales["units"].sum()) if not real_sales.empty else 0,
         "real_sales_revenue": round(float(real_sales["price"].sum()), 2) if not real_sales.empty else 0.0,
@@ -220,18 +299,96 @@ def analyze_transactions_and_unfulfilled_demand(
     return snapshot
 
 
+def _values_match(actual: Any, expected: Any) -> bool:
+    """Compare advisor-reported metric values strictly against verified snapshots."""
+    if isinstance(expected, dict):
+        if isinstance(actual, str):
+            try:
+                actual = json.loads(actual)
+            except (json.JSONDecodeError, ValueError):
+                return False
+        if not isinstance(actual, dict) or set(actual.keys()) != set(expected.keys()):
+            return False
+        return all(_values_match(actual[k], expected[k]) for k in expected)
+    if isinstance(expected, bool):
+        return isinstance(actual, bool) and actual == expected
+    if isinstance(expected, int):
+        if isinstance(actual, bool):
+            return False
+        if isinstance(actual, int):
+            return actual == expected
+        if isinstance(actual, float):
+            return math.isfinite(actual) and actual.is_integer() and int(actual) == expected
+        return False
+    if isinstance(expected, float):
+        if isinstance(actual, bool) or not isinstance(actual, (int, float)):
+            return False
+        return math.isfinite(float(actual)) and abs(float(actual) - expected) <= 0.01
+    return actual == expected
+
+
+def _normalize_dict_metric(val: Any) -> Any:
+    """Parse a JSON-stringified dict metric into a plain dict when possible."""
+    if isinstance(val, str):
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, dict):
+                return parsed
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return val
+
+
 def validate_advisor_output(
     ctx: RunContext[AdvisorContext], output: BusinessAdvisoryReport
 ) -> BusinessAdvisoryReport:
-    """Require both read-only tools and ≥3 distinct operational recommendations."""
-    if not ctx.deps.financials_checked:
+    """Require both read-only tools, verified metrics/date, and ≥3 recommendations."""
+    if not ctx.deps.financials_checked or ctx.deps.financial_snapshot is None:
         raise ModelRetry(
             "Call analyze_financial_and_inventory_state before returning the report."
         )
-    if not ctx.deps.transactions_checked:
+    if not ctx.deps.transactions_checked or ctx.deps.transaction_snapshot is None:
         raise ModelRetry(
             "Call analyze_transactions_and_unfulfilled_demand before returning the report."
         )
+    expected_date = normalize_date_str(ctx.deps.as_of_date)
+    try:
+        reported_date = normalize_date_str(output.as_of_date)
+    except (ValueError, TypeError):
+        raise ModelRetry(f"as_of_date must be '{expected_date}'.")
+    if reported_date != expected_date:
+        raise ModelRetry(
+            f"as_of_date '{output.as_of_date}' does not match requested '{expected_date}'."
+        )
+
+    expected_metrics = _expected_key_metrics(
+        ctx.deps.financial_snapshot, ctx.deps.transaction_snapshot
+    )
+    for key, exp_val in expected_metrics.items():
+        if key not in output.key_metrics:
+            raise ModelRetry(
+                f"key_metrics is missing required verified field '{key}' ({exp_val})."
+            )
+        if not _values_match(output.key_metrics[key], exp_val):
+            raise ModelRetry(
+                f"key_metrics['{key}']={output.key_metrics[key]!r} does not match "
+                f"verified tool value {exp_val!r}."
+            )
+
+    all_verified = _all_snapshot_metrics(
+        ctx.deps.financial_snapshot, ctx.deps.transaction_snapshot
+    )
+    for key, act_val in list(output.key_metrics.items()):
+        if key in all_verified:
+            exp_val = all_verified[key]
+            if not _values_match(act_val, exp_val):
+                raise ModelRetry(
+                    f"key_metrics['{key}']={act_val!r} does not match verified tool value "
+                    f"{exp_val!r}."
+                )
+            if isinstance(exp_val, dict) and isinstance(act_val, str):
+                output.key_metrics[key] = _normalize_dict_metric(act_val)
+
     if len(output.recommendations) < 3:
         raise ModelRetry("Provide at least 3 distinct data-grounded recommendations.")
     seen_titles = set()
@@ -251,6 +408,7 @@ def build_advisory_report_from_context(ctx: AdvisorContext) -> BusinessAdvisoryR
     tx = ctx.transaction_snapshot or {}
     demand = tx.get("unfulfilled_demand", {})
     counts = demand.get("unfulfilled_line_counts", {})
+    by_cat = demand.get("unfulfilled_by_category", {})
     top_skus = tx.get("top_discount_and_volume_skus", [])
     top_sku_str = (
         ", ".join(
@@ -258,6 +416,13 @@ def build_advisory_report_from_context(ctx: AdvisorContext) -> BusinessAdvisoryR
             for s in top_skus[:3]
         )
         or "no sales recorded"
+    )
+    missed_detail = (
+        ", ".join(
+            f"{row['item']} ({row['units']} units)"
+            for row in by_cat.get("deadline missed", [])[:4]
+        )
+        or "none"
     )
     recs = [
         OperationalRecommendation(
@@ -280,12 +445,13 @@ def build_advisory_report_from_context(ctx: AdvisorContext) -> BusinessAdvisoryR
             title="Pre-stock high-velocity items to reduce missed deadlines",
             evidence=(
                 f"{counts.get('deadline missed', 0)} requested line(s) missed delivery "
-                f"deadlines and {fin.get('low_or_depleted_count', 0)} seeded SKU(s) are "
-                "at or below min_stock_level."
+                f"deadlines (top: {missed_detail}) and "
+                f"{fin.get('low_or_depleted_count', 0)} seeded SKU(s) are at or below "
+                "min_stock_level."
             ),
             action=(
                 "Raise reorder thresholds for frequently ordered SKUs (such as A4 paper, "
-                "Cardstock, Colored paper, and Poster paper) ahead of peak event windows."
+                "Colored paper, Cardstock, and Glossy paper) ahead of peak event windows."
             ),
             expected_impact="Convert tight-deadline rejections into same-day or 1-day fulfillments.",
             priority="high",
@@ -296,7 +462,8 @@ def build_advisory_report_from_context(ctx: AdvisorContext) -> BusinessAdvisoryR
             evidence=(
                 f"Observed {counts.get('needs approval', 0)} substitution-approval holds, "
                 f"{counts.get('ambiguous unit', 0)} ambiguous-unit holds, and "
-                f"{counts.get('unavailable', 0)} non-catalog line(s)."
+                f"{counts.get('unavailable', 0)} non-catalog line(s) out of "
+                f"{demand.get('total_unfulfilled_lines', 0)} total unfulfilled lines."
             ),
             action=(
                 "Offer explicit unit-conversion/substitution approval replies and review "
@@ -306,21 +473,11 @@ def build_advisory_report_from_context(ctx: AdvisorContext) -> BusinessAdvisoryR
             priority="medium",
         ),
     ]
-    key_metrics = {
-        "cash_balance": fin.get("cash_balance"),
-        "full_inventory_value": fin.get("full_inventory_value"),
-        "full_total_assets": fin.get("full_total_assets"),
-        "real_sales_rows": tx.get("real_sales_rows"),
-        "real_sales_revenue": tx.get("real_sales_revenue"),
-        "total_discounts_given": tx.get("total_discounts_given"),
-        "post_seed_restock_rows": tx.get("post_seed_restock_rows"),
-        "post_seed_restock_cost": tx.get("post_seed_restock_cost"),
-        "unfulfilled_line_counts": counts,
-    }
+    key_metrics = _expected_key_metrics(fin, tx)
     return BusinessAdvisoryReport(
-        as_of_date=ctx.as_of_date,
+        as_of_date=normalize_date_str(ctx.as_of_date),
         executive_summary=(
-            f"As of {ctx.as_of_date}, cash is ${fin.get('cash_balance', 0.0):,.2f} and "
+            f"As of {normalize_date_str(ctx.as_of_date)}, cash is ${fin.get('cash_balance', 0.0):,.2f} and "
             f"full 46-SKU inventory value is ${fin.get('full_inventory_value', 0.0):,.2f} "
             f"across {tx.get('real_sales_rows', 0)} sales and "
             f"{tx.get('post_seed_restock_rows', 0)} restock orders."
