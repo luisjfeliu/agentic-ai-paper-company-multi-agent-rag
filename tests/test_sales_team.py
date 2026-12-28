@@ -4428,11 +4428,11 @@ class TestOrchestratorPipeline(unittest.TestCase):
         self.assertIn("customer approval", rendered.lower())
         self.assertIn("'reams'", rendered)
         self.assertIn("'packets'", rendered)
-        self.assertIn("5000 x sheets of A3 paper", rendered)
+        self.assertIn("5000 x A3 paper (unavailable)", rendered)
         self.assertNotIn("5000 x 5,000", rendered)
-        self.assertIn("500 x reams of cardboard for signage", rendered)
+        self.assertIn("500 x cardboard (unavailable)", rendered)
         self.assertNotIn("500 x 500", rendered)
-        self.assertIn("10000 x tickets", rendered)
+        self.assertIn("10000 x tickets (unavailable)", rendered)
         self.assertNotIn("10000 x 10,000", rendered)
 
     def test_non_catalog_decline_paths_scrub_pii_and_newlines(self):
@@ -4472,6 +4472,143 @@ class TestOrchestratorPipeline(unittest.TestCase):
             "custom mugs\n",
         ):
             self.assertNotIn(leak, out)
+
+        # Case A: Unmatched raw-text PII without email/phone/contact markers must not echo.
+        raw_pii_cases = [
+            ("10 balloons (Jane Doe)", 10, "10 x balloons (unavailable)", "Jane Doe"),
+            ("3 stickers at 123 Main Street", 3, "3 x stickers (unavailable)", "123 Main Street"),
+        ]
+        for phrase, qty, expected_line, forbidden in raw_pii_cases:
+            # inventory_assessment.items path
+            ctx_item = OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                inventory_assessment=InventoryAssessment(
+                    request_date="2025-04-01",
+                    deadline_date="2025-04-15",
+                    items=[
+                        ResolvedLineItem(
+                            requested_text=phrase,
+                            canonical_item_name=None,
+                            quantity=qty,
+                            status="unavailable",
+                        )
+                    ],
+                    has_fulfillable_items=False,
+                    summary="Unavailable.",
+                ),
+                approved_quote_quantities={},
+            )
+            out_item = build_customer_response_from_context(ctx_item)
+            self.assertIn(expected_line, out_item)
+            self.assertNotIn(forbidden, out_item)
+
+            # omitted non_catalog_requests fallback path
+            ctx_nc = OrderContext(
+                backend=self.backend,
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                non_catalog_requests=[{"requested_text": phrase, "quantity": qty}],
+                inventory_assessment=InventoryAssessment(
+                    request_date="2025-04-01",
+                    deadline_date="2025-04-15",
+                    items=[],
+                    has_fulfillable_items=False,
+                    summary="Unavailable.",
+                ),
+                approved_quote_quantities={},
+            )
+            out_nc = build_customer_response_from_context(ctx_nc)
+            self.assertIn(expected_line, out_nc)
+            self.assertNotIn(forbidden, out_nc)
+
+        # Case B: Colliding redacted labels must match by raw line identity/quantity + counts.
+        mugs = "10 custom mugs for Jane Smith"
+        hats = "20 novelty hats for Joe Jones"
+        # B1: Both omitted from inventory_assessment.items -> both rendered.
+        ctx_b1 = OrderContext(
+            backend=self.backend,
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            non_catalog_requests=[
+                {"requested_text": mugs, "quantity": 10},
+                {"requested_text": hats, "quantity": 20},
+            ],
+            inventory_assessment=InventoryAssessment(
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                items=[],
+                has_fulfillable_items=False,
+                summary="Unavailable.",
+            ),
+            approved_quote_quantities={},
+        )
+        out_b1 = build_customer_response_from_context(ctx_b1)
+        self.assertEqual(out_b1.count("10 x requested non-catalog item (unavailable)"), 1)
+        self.assertEqual(out_b1.count("20 x requested non-catalog item (unavailable)"), 1)
+        self.assertNotIn("Jane Smith", out_b1)
+        self.assertNotIn("Joe Jones", out_b1)
+
+        # B2: First reported in inventory_assessment.items, second omitted -> both rendered once.
+        ctx_b2 = OrderContext(
+            backend=self.backend,
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            non_catalog_requests=[
+                {"requested_text": mugs, "quantity": 10},
+                {"requested_text": hats, "quantity": 20},
+            ],
+            inventory_assessment=InventoryAssessment(
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                items=[
+                    ResolvedLineItem(
+                        requested_text=mugs,
+                        canonical_item_name=None,
+                        quantity=10,
+                        status="unavailable",
+                    )
+                ],
+                has_fulfillable_items=False,
+                summary="Unavailable.",
+            ),
+            approved_quote_quantities={},
+        )
+        out_b2 = build_customer_response_from_context(ctx_b2)
+        self.assertEqual(out_b2.count("10 x requested non-catalog item (unavailable)"), 1)
+        self.assertEqual(out_b2.count("20 x requested non-catalog item (unavailable)"), 1)
+        self.assertNotIn("Jane Smith", out_b2)
+        self.assertNotIn("Joe Jones", out_b2)
+
+        # B3: Duplicate identical raw lines with only one reported -> rendered twice total.
+        ctx_b3 = OrderContext(
+            backend=self.backend,
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            non_catalog_requests=[
+                {"requested_text": mugs, "quantity": 10},
+                {"requested_text": mugs, "quantity": 10},
+            ],
+            inventory_assessment=InventoryAssessment(
+                request_date="2025-04-01",
+                deadline_date="2025-04-15",
+                items=[
+                    ResolvedLineItem(
+                        requested_text=mugs,
+                        canonical_item_name=None,
+                        quantity=10,
+                        status="unavailable",
+                    )
+                ],
+                has_fulfillable_items=False,
+                summary="Unavailable.",
+            ),
+            approved_quote_quantities={},
+        )
+        out_b3 = build_customer_response_from_context(ctx_b3)
+        self.assertEqual(out_b3.count("10 x requested non-catalog item (unavailable)"), 2)
+        self.assertNotIn("Jane Smith", out_b3)
 
         # Also verify validate_orchestrator_output blocks emails & phones in free text.
         from sales_team.agents.orchestrator import validate_orchestrator_output

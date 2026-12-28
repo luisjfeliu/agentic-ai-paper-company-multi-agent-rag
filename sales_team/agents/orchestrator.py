@@ -1,5 +1,6 @@
 """Orchestrator Agent coordinating Inventory, Quoting, and Sales agents."""
 
+from collections import Counter
 from datetime import datetime
 import re
 from typing import Any, Callable, Dict, List, Optional
@@ -61,12 +62,6 @@ _DOLLAR_AMOUNT_RE = re.compile(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PHONE_RE = re.compile(
     r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}(?!\d)"
-)
-_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
-_CONTACT_MARKER_RE = re.compile(
-    r"\b(?:contact|call|email|e-mail|phone|tel|text|reach|attn|mr\.?|mrs\.?|ms\.?|dr\.?)\b"
-    r"|\b(?:for|from|deliver\s+to|ship\s+to)\s+[A-Z][a-z]+\s+[A-Z][a-z]+\b",
-    re.IGNORECASE,
 )
 _NON_CATALOG_DISPLAY_NAMES = {
     "balloon": "balloons",
@@ -297,44 +292,36 @@ def _strip_leading_quantity(text: str, quantity: int) -> str:
     return cleaned
 
 
+def _normalize_raw_non_catalog_key(raw_text: str, quantity: int) -> tuple[str, int]:
+    """Return a canonical identity/quantity key for matching raw non-catalog lines."""
+    single_line = re.sub(r"\s+", " ", (raw_text or "")).strip()
+    stripped = _strip_leading_quantity(single_line, quantity).strip(" .,;:-")
+    return (stripped.lower(), int(quantity))
+
+
 def _sanitize_non_catalog_label(
     raw_text: str, quantity: int, ctx: OrderContext
 ) -> str:
-    """Return a clean product-only label without contact data, PII, or newlines."""
-    original = raw_text or ""
-    has_newline = "\n" in original or "\r" in original
-    single_line = re.sub(r"\s+", " ", original).strip()
+    """Return a strict allowlist product-only label without echoing untrusted text."""
+    del ctx  # Kept for signature compatibility with callers such as negotiation.py.
+    single_line = re.sub(r"\s+", " ", (raw_text or "")).strip()
     cleaned = _strip_leading_quantity(single_line, quantity)
+    low = cleaned.lower()
 
-    # Also detect standalone "First Last" capitalized contact names in untrusted phrases.
-    # Avoid tripping on harmless phrasing like "A3 Paper" by checking two alpha words >= 2 chars.
-    has_contact_info = (
-        has_newline
-        or bool(_EMAIL_RE.search(cleaned))
-        or bool(_PHONE_RE.search(cleaned))
-        or bool(_URL_RE.search(cleaned))
-        or bool(_CONTACT_MARKER_RE.search(cleaned))
-    )
-    is_unsafe = (
-        not cleaned
-        or len(cleaned) > 80
-        or has_contact_info
-        or not _is_text_customer_safe(cleaned, ctx)
-    )
-    if is_unsafe:
-        low = cleaned.lower()
-        for kw in NON_CATALOG_KEYWORDS:
-            if kw in low:
-                return _NON_CATALOG_DISPLAY_NAMES.get(kw, kw)
-        if re.search(r"\ba3\b", low) and "paper" in low:
-            return "A3 paper"
-        if re.search(r"\bbags?\b", low) and "party" not in low:
-            return "paper bags"
-        return "requested non-catalog item"
-
-    # Strip any trailing punctuation noise and keep length reasonable.
-    cleaned = cleaned.strip(" .,;:-")
-    return cleaned[:60].strip() or "requested non-catalog item"
+    for kw in NON_CATALOG_KEYWORDS:
+        if kw in low:
+            return _NON_CATALOG_DISPLAY_NAMES.get(kw, kw)
+    if re.search(r"\ba3\b", low) and any(
+        tok in low for tok in ("paper", "sheet", "glossy", "matte", "colored")
+    ):
+        return "A3 paper"
+    if re.search(r"\ba5\b", low) and any(
+        tok in low for tok in ("paper", "sheet", "glossy", "matte", "colored")
+    ):
+        return "A5 paper"
+    if re.search(r"\bbags?\b", low) and "party" not in low:
+        return "paper bags"
+    return "requested non-catalog item"
 
 
 def _safe_inventory_decline_reason(
@@ -482,7 +469,7 @@ def build_customer_response_from_context(ctx: OrderContext) -> str:
 
     # Collect inventory-stage declines, ambiguous-unit lines, and preserved non-catalog lines.
     unfulfilled_lines: List[str] = []
-    seen_unfulfilled_text: set[str] = set()
+    reported_non_catalog_counts: Counter[tuple[str, int]] = Counter()
     committed_names = (
         {line.item_name for line in receipt.lines if line.committed}
         if receipt is not None
@@ -503,6 +490,11 @@ def build_customer_response_from_context(ctx: OrderContext) -> str:
                     label = _sanitize_non_catalog_label(
                         item.requested_text, item.quantity, ctx
                     )
+                    reported_non_catalog_counts[
+                        _normalize_raw_non_catalog_key(
+                            item.requested_text, int(item.quantity)
+                        )
+                    ] += 1
                 safe_reason = _safe_inventory_decline_reason(
                     item.status,
                     item.canonical_item_name,
@@ -513,33 +505,22 @@ def build_customer_response_from_context(ctx: OrderContext) -> str:
                 unfulfilled_lines.append(
                     f"- {item.quantity} x {label} ({status_label}): {safe_reason}"
                 )
-                seen_unfulfilled_text.add(item.requested_text.strip().lower())
-                seen_unfulfilled_text.add(
-                    _strip_leading_quantity(item.requested_text, item.quantity).lower()
-                )
-                seen_unfulfilled_text.add(label.lower())
-                if item.canonical_item_name:
-                    seen_unfulfilled_text.add(item.canonical_item_name.strip().lower())
 
     # Preserve unmatched non-catalog requests even if inventory_agent omitted them.
+    # Match by raw line identity/quantity occurrence counts, never redacted labels.
     for raw_nc in ctx.non_catalog_requests:
         req_txt = str(raw_nc.get("requested_text", "")).strip()
         if not req_txt:
             continue
         qty = int(raw_nc.get("quantity", 1))
+        raw_key = _normalize_raw_non_catalog_key(req_txt, qty)
+        if reported_non_catalog_counts[raw_key] > 0:
+            reported_non_catalog_counts[raw_key] -= 1
+            continue
         display_txt = _sanitize_non_catalog_label(req_txt, qty, ctx)
-        stripped_raw = _strip_leading_quantity(req_txt, qty).lower()
-        if (
-            req_txt.lower() not in seen_unfulfilled_text
-            and stripped_raw not in seen_unfulfilled_text
-            and display_txt.lower() not in seen_unfulfilled_text
-        ):
-            unfulfilled_lines.append(
-                f"- {qty} x {display_txt} (unavailable): Not carried in our catalog."
-            )
-            seen_unfulfilled_text.add(req_txt.lower())
-            seen_unfulfilled_text.add(stripped_raw)
-            seen_unfulfilled_text.add(display_txt.lower())
+        unfulfilled_lines.append(
+            f"- {qty} x {display_txt} (unavailable): Not carried in our catalog."
+        )
 
     # Add sales-stage declined / unattempted lines using tool-recorded reasons (never model prose).
     if receipt is not None:
