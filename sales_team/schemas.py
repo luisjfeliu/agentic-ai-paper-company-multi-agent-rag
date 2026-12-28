@@ -168,3 +168,82 @@ class OrderContext:
     financial_health_checked: bool = False
     financial_health_ok: Optional[bool] = None
     financial_health_snapshot: Optional[Dict[str, Any]] = None
+
+
+class NegotiationPersona(BaseModel):
+    """Customer context driving the optional S11 negotiation simulator."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    job: str
+    need_size: str
+    event: str
+    mood: str = "pragmatic"
+    request_date: str
+    deadline_date: Optional[str] = None
+    initial_request: str
+    initial_lines: List[RequestedOrderLine]
+    max_budget: Optional[float] = Field(default=None, gt=0)
+    accepts_substitutes: bool = True
+
+
+class CustomerNegotiationTurn(BaseModel):
+    """Single structured customer response during a bounded negotiation round."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    decision: Literal["counter", "accept", "walk_away"]
+    customer_message: str
+    revised_lines: List[RequestedOrderLine] = Field(default_factory=list)
+    revised_deadline: Optional[str] = None
+    approved_substitutes: List[str] = Field(default_factory=list)
+    rationale: str = ""
+
+
+class NegotiationOutcome(BaseModel):
+    """Final result of a bounded multi-turn negotiation session."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    status: Literal["accepted", "declined", "max_rounds_reached"]
+    rounds_completed: int = Field(ge=0)
+    transcript: List[Dict[str, Any]]
+    final_response: str
+    total_charged: float = Field(default=0.0, ge=0.0)
+    approved_substitutes: List[str] = Field(default_factory=list)
+
+
+class OperationalRecommendation(BaseModel):
+    """Single evidence-grounded recommendation from the Business Advisor Agent."""
+
+    category: Literal[
+        "inventory", "pricing", "catalog", "lead_time", "operations"
+    ]
+    title: str
+    evidence: str
+    action: str
+    expected_impact: str
+    priority: Literal["high", "medium", "low"]
+
+
+class BusinessAdvisoryReport(BaseModel):
+    """Structured operational advisory report produced by Agent #5 (S13)."""
+
+    as_of_date: str
+    executive_summary: str
+    key_metrics: Dict[str, Any]
+    recommendations: List[OperationalRecommendation]
+
+
+@dataclass
+class AdvisorContext:
+    """Read-only analytics context for the Business Advisor Agent (S13)."""
+
+    backend: PaperCompanyBackend
+    as_of_date: str
+    results_csv_path: str = "test_results.csv"
+    results: Optional[List[Dict[str, Any]]] = None
+    financial_snapshot: Optional[Dict[str, Any]] = None
+    transaction_snapshot: Optional[Dict[str, Any]] = None
+    financials_checked: bool = False
+    transactions_checked: bool = False

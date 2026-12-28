@@ -594,13 +594,19 @@ def search_quote_history(search_terms: List[str], limit: int = 5) -> List[Dict]:
 # above are injected via `PaperCompanyBackend` to avoid circular imports.
 from sales_team import (
     PaperCompanyBackend,
+    TerminalProgressAnimator,
     build_model,
     compute_full_inventory_value,
+    create_business_advisor_agent,
+    create_customer_negotiation_agent,
     create_inventory_agent,
     create_orchestrator_agent,
     create_quoting_agent,
     create_sales_fulfillment_agent,
+    format_advisory_report_markdown,
     handle_customer_request,
+    run_business_advisory,
+    run_negotiation_demo,
 )
 
 backend = PaperCompanyBackend(
@@ -621,6 +627,8 @@ _inventory_agent = None
 _quoting_agent = None
 _sales_fulfillment_agent = None
 _orchestrator_agent = None
+_business_advisor_agent = None
+_customer_negotiation_agent = None
 
 
 def get_model():
@@ -668,26 +676,104 @@ def get_orchestrator_agent():
     return _orchestrator_agent
 
 
+def get_business_advisor_agent():
+    """Lazily initialize and cache the Business Advisor Agent (S13, Agent #5 of 5)."""
+    global _business_advisor_agent
+    if _business_advisor_agent is None:
+        _business_advisor_agent = create_business_advisor_agent(get_model())
+    return _business_advisor_agent
+
+
+def get_customer_negotiation_agent():
+    """Lazily initialize and cache the optional Customer Negotiation Agent (S11)."""
+    global _customer_negotiation_agent
+    if _customer_negotiation_agent is None:
+        _customer_negotiation_agent = create_customer_negotiation_agent(get_model())
+    return _customer_negotiation_agent
+
+
 def call_multi_agent_system(
     request_text: str,
     request_date: str = None,
     deadline_date: str = None,
     customer_context: str = "",
+    animate: bool = False,
 ) -> str:
     """Handle a customer quote request end-to-end using the 4-agent team."""
-    return handle_customer_request(
-        backend=backend,
-        orchestrator_agent=get_orchestrator_agent(),
-        request_text=request_text,
-        request_date=request_date,
-        deadline_date=deadline_date,
-        customer_context=customer_context,
+    with TerminalProgressAnimator(enabled=animate) as animator:
+        return handle_customer_request(
+            backend=backend,
+            orchestrator_agent=get_orchestrator_agent(),
+            request_text=request_text,
+            request_date=request_date,
+            deadline_date=deadline_date,
+            customer_context=customer_context,
+            progress_callback=animator.emit if animate else None,
+        )
+
+
+def _init_demo_database_on_engine(engine):
+    """Initialize starter seed data onto an isolated engine for S11 demos."""
+    global db_engine
+    prev_engine = db_engine
+    db_engine = engine
+    try:
+        init_database(engine)
+    finally:
+        db_engine = prev_engine
+
+
+def _make_backend_for_engine(engine) -> PaperCompanyBackend:
+    """Return a PaperCompanyBackend bound to ``engine`` without touching global DB."""
+
+    def _with_engine(fn):
+        def _wrapped(*args, **kwargs):
+            global db_engine
+            prev = db_engine
+            db_engine = engine
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                db_engine = prev
+
+        return _wrapped
+
+    return PaperCompanyBackend(
+        db_engine=engine,
+        paper_supplies=paper_supplies,
+        create_transaction=_with_engine(create_transaction),
+        get_all_inventory=_with_engine(get_all_inventory),
+        get_stock_level=_with_engine(get_stock_level),
+        get_supplier_delivery_date=get_supplier_delivery_date,
+        get_cash_balance=_with_engine(get_cash_balance),
+        generate_financial_report=_with_engine(generate_financial_report),
+        search_quote_history=_with_engine(search_quote_history),
     )
+
+
+def run_advisor_analysis(
+    as_of_date: str = "2025-04-17",
+    results_csv_path: str = "test_results.csv",
+    output_path: str = "advisory_report.md",
+):
+    """Run read-only Business Advisor Agent (S13) and save Markdown report."""
+    report = run_business_advisory(
+        backend=backend,
+        advisor_agent=get_business_advisor_agent(),
+        as_of_date=as_of_date,
+        results_csv_path=results_csv_path,
+    )
+    markdown = format_advisory_report_markdown(report)
+    if output_path:
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write(markdown)
+    print(markdown)
+    return report
 
 
 # Run your test scenarios by writing them here. Make sure to keep track of them.
 
-def run_test_scenarios():
+def run_test_scenarios(animate: bool = False):
     
     print("Initializing Database...")
     init_database(db_engine)
@@ -742,13 +828,15 @@ def run_test_scenarios():
         customer_context = (
             f"{row['job']} organizing {row['event']} (order size: {row['need_size']})"
         )
-        response = handle_customer_request(
-            backend=backend,
-            orchestrator_agent=orchestrator,
-            request_text=request_with_date,
-            request_date=request_date,
-            customer_context=customer_context,
-        )
+        with TerminalProgressAnimator(enabled=animate) as animator:
+            response = handle_customer_request(
+                backend=backend,
+                orchestrator_agent=orchestrator,
+                request_text=request_with_date,
+                request_date=request_date,
+                customer_context=customer_context,
+                progress_callback=animator.emit if animate else None,
+            )
 
         # Update state (full 46-SKU catalog valuation)
         report = generate_financial_report(request_date)
@@ -785,4 +873,52 @@ def run_test_scenarios():
 
 
 if __name__ == "__main__":
-    results = run_test_scenarios()
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Beaver's Choice Paper Company Multi-Agent System"
+    )
+    parser.add_argument(
+        "--animate",
+        action="store_true",
+        help="Show live customer-safe terminal progress animation (S12).",
+    )
+    parser.add_argument(
+        "--negotiate-demo",
+        action="store_true",
+        help="Run the optional customer negotiation demo on an isolated temp DB (S11).",
+    )
+    parser.add_argument(
+        "--advisor",
+        action="store_true",
+        help="Run the read-only Business Advisor Agent over existing DB/CSV results (S13).",
+    )
+    parser.add_argument(
+        "--advisor-date",
+        default="2025-04-17",
+        help="As-of date (YYYY-MM-DD) for --advisor (default: 2025-04-17).",
+    )
+    parser.add_argument(
+        "--advisor-output",
+        default="advisory_report.md",
+        help="Output Markdown path for --advisor (default: advisory_report.md).",
+    )
+    args = parser.parse_args()
+
+    if args.negotiate_demo:
+        run_negotiation_demo(
+            model=get_model(),
+            orchestrator_agent=get_orchestrator_agent(),
+            init_db_fn=_init_demo_database_on_engine,
+            paper_supplies=paper_supplies,
+            helper_factory=_make_backend_for_engine,
+            animate=args.animate,
+        )
+    elif args.advisor:
+        run_advisor_analysis(
+            as_of_date=args.advisor_date,
+            results_csv_path="test_results.csv",
+            output_path=args.advisor_output,
+        )
+    else:
+        results = run_test_scenarios(animate=args.animate)

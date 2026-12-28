@@ -25,7 +25,7 @@ flowchart TB
     CUST["<div style='text-align:center; width:540px'><b>Customer Inquiry</b><br/>Request text + request_date (YYYY-MM-DD) + deadline (strict 'before' = date − 1d)</div>"]
 
     %% ── ORCHESTRATOR BAND (Control Hub) ───────────────────────────────────────
-    subgraph ORCH_BOX["1. Orchestrator Agent (orchestrator_agent)  •  4 of 5 Core Agents  •  pydantic-ai"]
+    subgraph ORCH_BOX["1. Orchestrator Agent (orchestrator_agent)  •  5 of 5 Max Agents  •  pydantic-ai"]
         direction LR
         ORCH["<div style='text-align:left; width:290px'><b>Coordinator &amp; Controller</b><br/>• Parses items, dates &amp; deadlines<br/>• Delegates via <b>RunContext[OrderContext]</b><br/>• Sanitizes PII &amp; blocks internal leaks</div>"]
         DEC{"Any fulfillable<br/>items?"}
@@ -90,6 +90,18 @@ flowchart TB
     QUO_BOX -->|"history &amp; catalog reads"| DATA
     SAL_BOX -->|"health reads &amp; sale writes"| DATA
 
+    %% ── READ-ONLY ADVISORY BAND (Agent #5 of 5 — S13) ─────────────────────────
+    subgraph ADV_BOX["5. Business Advisor Agent (business_advisor_agent)  •  Read-Only Post-Evaluation (--advisor)"]
+        direction LR
+        T_ADV1["<div style='text-align:left; width:310px'><b>analyze_financial_and_inventory_state</b><br/>Helpers: <b>get_cash_balance</b>,<br/><b>generate_financial_report</b>, <b>get_all_inventory</b><br/>Out: assets, 46-SKU value, low stock</div>"]
+        T_ADV2["<div style='text-align:left; width:310px'><b>analyze_transactions_and_unfulfilled_demand</b><br/>Source: SQL over <b>transactions</b> + <b>test_results.csv</b><br/>Out: SKU margins, discounts, missed demand</div>"]
+        ADV_OUT["<div style='text-align:center; width:260px'><b>BusinessAdvisoryReport</b><br/>Saved to <b>advisory_report.md</b><br/>(≥3 evidence-grounded recommendations)</div>"]
+
+        T_ADV1 --> T_ADV2 --> ADV_OUT
+    end
+
+    DATA -.->|"read-only analytics"| ADV_BOX
+
     %% ── Dual Light/Dark Mode Styling ──────────────────────────────────────────
     classDef external fill:#e2e8f0,stroke:#475569,stroke-width:2px,color:#0f172a
     classDef orchNode fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
@@ -98,19 +110,22 @@ flowchart TB
     classDef invTool fill:#ffffff,stroke:#22c55e,stroke-width:1.75px,color:#0f172a
     classDef quoTool fill:#ffffff,stroke:#8b5cf6,stroke-width:1.75px,color:#0f172a
     classDef salTool fill:#ffffff,stroke:#f97316,stroke-width:1.75px,color:#0f172a
+    classDef advTool fill:#ffffff,stroke:#0d9488,stroke-width:1.75px,color:#0f172a
     classDef dbNode fill:#e2e8f0,stroke:#475569,stroke-width:1.75px,color:#0f172a
 
     class CUST,RESP external
     class ORCH orchNode
     class DEC,SHORT decisionNode
-    class INV_OUT,QUO_OUT,SAL_OUT outNode
+    class INV_OUT,QUO_OUT,SAL_OUT,ADV_OUT outNode
     class T_INV1,T_INV2,T_INV3,T_INV4 invTool
     class T_QUO1,T_QUO2 quoTool
     class T_SAL1,T_SAL2 salTool
+    class T_ADV1,T_ADV2 advTool
     class DB_CAT,DB_INV,DB_Q,DB_TX dbNode
 
     style ORCH_BOX fill:#eff6ff,stroke:#3b82f6,stroke-width:2px,color:#1e3a8a
     style INV_BOX fill:#f0fdf4,stroke:#22c55e,stroke-width:2px,color:#14532d
     style QUO_BOX fill:#f5f3ff,stroke:#8b5cf6,stroke-width:2px,color:#4c1d95
     style SAL_BOX fill:#fff7ed,stroke:#f97316,stroke-width:2px,color:#7c2d12
+    style ADV_BOX fill:#f0fdfa,stroke:#0d9488,stroke-width:2px,color:#134e4a
     style DATA fill:#f1f5f9,stroke:#64748b,stroke-width:2px,color:#1e293b

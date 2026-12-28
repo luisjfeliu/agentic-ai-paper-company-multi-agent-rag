@@ -4676,5 +4676,405 @@ class TestTerminalAnimation(unittest.TestCase):
         self.assertNotIn("jane@example.com", sbuf.getvalue())
 
 
+class TestCustomerNegotiation(unittest.TestCase):
+    def setUp(self):
+        self.backend, self.db_path = _make_isolated_backend()
+
+    def tearDown(self):
+        self.backend.db_engine.dispose()
+        if os.path.exists(self.db_path):
+            os.remove(self.db_path)
+
+    def test_pre_acceptance_offer_and_walk_away_write_zero_rows(self):
+        from sales_team import (
+            NegotiationPersona,
+            build_negotiation_offer,
+            create_customer_negotiation_agent,
+            run_negotiation_session,
+        )
+
+        tx_before = int(
+            pd.read_sql("SELECT COUNT(*) AS n FROM transactions", self.backend.db_engine)["n"].iloc[0]
+        )
+        offer = build_negotiation_offer(
+            backend=self.backend,
+            request_date="2025-04-07",
+            deadline_date="2025-04-15",
+            requested_lines=[
+                RequestedOrderLine(requested_text='poster boards (24" x 36")', quantity=300),
+                RequestedOrderLine(requested_text="balloons", quantity=200),
+            ],
+        )
+        self.assertEqual(len(offer["fulfillable_items"]), 0)
+        self.assertEqual(len(offer["held_or_declined"]), 2)
+        statuses = {h["status"] for h in offer["held_or_declined"]}
+        self.assertEqual(statuses, {"needs_approval", "unavailable"})
+
+        # Customer walks away -> zero DB writes.
+        def walk_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "decision": "walk_away",
+                            "customer_message": "Those items are essential; I'll pass.",
+                            "rationale": "Unfulfilled core items.",
+                        },
+                    )
+                ]
+            )
+
+        persona = NegotiationPersona(
+            job="event manager",
+            need_size="medium",
+            event="gala",
+            mood="impatient",
+            request_date="2025-04-07",
+            deadline_date="2025-04-15",
+            initial_request='300 poster boards (24" x 36") and 200 balloons',
+            initial_lines=[
+                RequestedOrderLine(requested_text='poster boards (24" x 36")', quantity=300),
+                RequestedOrderLine(requested_text="balloons", quantity=200),
+            ],
+            accepts_substitutes=False,
+        )
+        unused = FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("unused")]))
+        orch = create_orchestrator_agent(
+            unused,
+            create_inventory_agent(unused),
+            create_quoting_agent(unused),
+            create_sales_fulfillment_agent(unused),
+        )
+        outcome = run_negotiation_session(
+            backend=self.backend,
+            customer_agent=create_customer_negotiation_agent(FunctionModel(walk_model)),
+            orchestrator_agent=orch,
+            persona=persona,
+            max_rounds=3,
+        )
+        self.assertEqual(outcome.status, "declined")
+        self.assertEqual(outcome.total_charged, 0.0)
+        tx_after = int(
+            pd.read_sql("SELECT COUNT(*) AS n FROM transactions", self.backend.db_engine)["n"].iloc[0]
+        )
+        self.assertEqual(tx_after, tx_before)
+
+    def test_counter_approving_substitute_then_accept_commits_only_after_acceptance(self):
+        from sales_team import (
+            NegotiationPersona,
+            create_customer_negotiation_agent,
+            run_negotiation_session,
+        )
+
+        turns = {"n": 0}
+
+        def cust_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            turns["n"] += 1
+            if turns["n"] == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "decision": "counter",
+                                "customer_message": "I approve Large poster paper (24x36 inches) as a substitute.",
+                                "approved_substitutes": ["Large poster paper (24x36 inches)"],
+                                "rationale": "Flexible on rigid board for exhibition.",
+                            },
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "decision": "accept",
+                            "customer_message": "Accepted! Please proceed.",
+                            "approved_substitutes": ["Large poster paper (24x36 inches)"],
+                            "rationale": "Fits budget and deadline.",
+                        },
+                    )
+                ]
+            )
+
+        def inv_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "check_item_stock" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="check_item_stock",
+                            args={
+                                "item_name": "Large poster paper (24x36 inches)",
+                                "requested_quantity": 100,
+                            },
+                            tool_call_id="c1",
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "request_date": "2025-04-07",
+                            "deadline_date": "2025-04-15",
+                            "items": [
+                                {
+                                    "requested_text": '100 poster boards (24" x 36")',
+                                    "canonical_item_name": "Large poster paper (24x36 inches)",
+                                    "quantity": 100,
+                                    "unit_price": 1.00,
+                                    "on_hand_stock": 200,
+                                    "restock_qty": 0,
+                                    "restock_ordered": False,
+                                    "estimated_delivery_date": "2025-04-07",
+                                    "status": "in_stock",
+                                    "note": "Substitute approved by customer.",
+                                }
+                            ],
+                            "has_fulfillable_items": True,
+                            "summary": "Approved substitute in stock.",
+                        },
+                    )
+                ]
+            )
+
+        def quo_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "calculate_itemized_quote" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name="find_historical_quotes", args={"search_terms": ["poster"]}, tool_call_id="hq"),
+                        ToolCallPart(
+                            tool_name="calculate_itemized_quote",
+                            args={"line_items": [{"item_name": "Large poster paper (24x36 inches)", "quantity": 100}]},
+                            tool_call_id="cq",
+                        ),
+                    ]
+                )
+            calc = next(
+                p.content for m in messages for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return" and p.tool_name == "calculate_itemized_quote"
+            )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "items": calc["items"],
+                            "subtotal": calc["subtotal"],
+                            "discount_pct": calc["discount_pct"],
+                            "discount_amount": calc["discount_amount"],
+                            "final_total": calc["final_total"],
+                            "discount_rationale": calc["discount_rationale"],
+                            "historical_reference_note": "Checked.",
+                        },
+                    )
+                ]
+            )
+
+        def sal_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "review_financial_health" not in done:
+                return ModelResponse(parts=[ToolCallPart(tool_name="review_financial_health", args={}, tool_call_id="rh")])
+            if "finalize_sale_transaction" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="finalize_sale_transaction",
+                            args={"item_name": "Large poster paper (24x36 inches)", "quantity": 100, "price": 95.0},
+                            tool_call_id="fs",
+                        )
+                    ]
+                )
+            ret = next(
+                p.content for m in messages for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return" and p.tool_name == "finalize_sale_transaction"
+            )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "status": "fulfilled",
+                            "lines": [
+                                {
+                                    "item_name": ret["item_name"],
+                                    "quantity": ret["quantity"],
+                                    "total_price": ret["total_price"],
+                                    "committed": True,
+                                    "remaining_stock": ret["remaining_stock"],
+                                    "reason": "Finalized.",
+                                }
+                            ],
+                            "total_charged": ret["total_price"],
+                            "expected_delivery_date": ret["confirmed_delivery_date"],
+                            "customer_summary": "Done.",
+                            "declined_items_summary": "",
+                        },
+                    )
+                ]
+            )
+
+        def orch_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "delegate_inventory_check" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_inventory_check",
+                            args={
+                                "requested_lines": [{"requested_text": 'poster boards (24" x 36")', "quantity": 100}],
+                                "deadline_date": "2025-04-15",
+                            },
+                            tool_call_id="di",
+                        )
+                    ]
+                )
+            if "delegate_quote_generation" not in done:
+                return ModelResponse(parts=[ToolCallPart(tool_name="delegate_quote_generation", args={}, tool_call_id="dq")])
+            if "delegate_sales_fulfillment" not in done:
+                return ModelResponse(parts=[ToolCallPart(tool_name="delegate_sales_fulfillment", args={}, tool_call_id="ds")])
+            return ModelResponse(parts=[TextPart("Confirmed for $95.00 on 2025-04-07.")])
+
+        orch = create_orchestrator_agent(
+            FunctionModel(orch_model),
+            create_inventory_agent(FunctionModel(inv_model)),
+            create_quoting_agent(FunctionModel(quo_model)),
+            create_sales_fulfillment_agent(FunctionModel(sal_model)),
+        )
+        persona = NegotiationPersona(
+            job="business owner",
+            need_size="medium",
+            event="exhibition",
+            mood="pragmatic",
+            request_date="2025-04-07",
+            deadline_date="2025-04-15",
+            initial_request='100 poster boards (24" x 36")',
+            initial_lines=[RequestedOrderLine(requested_text='poster boards (24" x 36")', quantity=100)],
+            max_budget=110.0,
+            accepts_substitutes=True,
+        )
+        outcome = run_negotiation_session(
+            backend=self.backend,
+            customer_agent=create_customer_negotiation_agent(FunctionModel(cust_model)),
+            orchestrator_agent=orch,
+            persona=persona,
+            max_rounds=3,
+        )
+        self.assertEqual(outcome.status, "accepted")
+        self.assertEqual(outcome.rounds_completed, 2)
+        self.assertAlmostEqual(outcome.total_charged, 95.0, places=2)
+        self.assertIn("Large poster paper (24x36 inches)", outcome.approved_substitutes)
+        tx = pd.read_sql(
+            "SELECT item_name, units, price FROM transactions WHERE transaction_type='sales' AND item_name IS NOT NULL",
+            self.backend.db_engine,
+        )
+        self.assertEqual(len(tx), 1)
+        self.assertEqual(tx["item_name"].iloc[0], "Large poster paper (24x36 inches)")
+
+
+class TestBusinessAdvisor(unittest.TestCase):
+    def setUp(self):
+        self.backend, self.db_path = _make_isolated_backend()
+
+    def tearDown(self):
+        self.backend.db_engine.dispose()
+        if os.path.exists(self.db_path):
+            os.remove(self.db_path)
+
+    def test_advisor_is_read_only_and_enforces_both_tools_and_three_recommendations(self):
+        from sales_team import (
+            AdvisorContext,
+            create_business_advisor_agent,
+            format_advisory_report_markdown,
+            run_business_advisory,
+        )
+
+        # Seed a realistic sale + restock + unfulfilled summary.
+        self.backend.create_transaction("Poster paper", "stock_orders", 500, 125.0, "2025-04-03")
+        self.backend.create_transaction("Poster paper", "sales", 500, 118.75, "2025-04-03")
+        tx_before = int(
+            pd.read_sql("SELECT COUNT(*) AS n FROM transactions", self.backend.db_engine)["n"].iloc[0]
+        )
+        sample_results = [
+            {
+                "request_id": 2,
+                "request_date": "2025-04-03",
+                "cash_balance": 45053.45,
+                "inventory_value": 4940.30,
+                "response": (
+                    "Order Status: Partially Fulfilled\n"
+                    "Total charged: $118.75\n"
+                    "Unfulfilled items / clarifications needed:\n"
+                    "- 200 x balloons (unavailable): Not carried in our catalog.\n"
+                    "- 500 x Standard copy paper (ambiguous unit): Packaging unit ('reams') requires clarification.\n"
+                ),
+            }
+        ]
+
+        # Test validator rejects skipped tools & fallback produces grounded report.
+        def bad_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "as_of_date": "2025-04-17",
+                            "executive_summary": "Generic.",
+                            "key_metrics": {},
+                            "recommendations": [],
+                        },
+                    )
+                ]
+            )
+
+        advisor = create_business_advisor_agent(FunctionModel(bad_model))
+        report = run_business_advisory(
+            backend=self.backend,
+            advisor_agent=advisor,
+            as_of_date="2025-04-17",
+            results=sample_results,
+        )
+        self.assertGreaterEqual(len(report.recommendations), 3)
+        self.assertEqual(report.key_metrics["real_sales_rows"], 1)
+        self.assertAlmostEqual(report.key_metrics["real_sales_revenue"], 118.75, places=2)
+        self.assertAlmostEqual(report.key_metrics["total_discounts_given"], 6.25, places=2)
+        self.assertEqual(report.key_metrics["unfulfilled_line_counts"]["unavailable"], 1)
+        self.assertEqual(report.key_metrics["unfulfilled_line_counts"]["ambiguous unit"], 1)
+        md = format_advisory_report_markdown(report)
+        self.assertIn("Poster paper", md)
+        self.assertIn("Operational Recommendations", md)
+
+        # Read-only invariant: zero new transactions written by advisor.
+        tx_after = int(
+            pd.read_sql("SELECT COUNT(*) AS n FROM transactions", self.backend.db_engine)["n"].iloc[0]
+        )
+        self.assertEqual(tx_after, tx_before)
+
+
 if __name__ == "__main__":
     unittest.main()
