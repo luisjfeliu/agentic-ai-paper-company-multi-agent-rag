@@ -909,11 +909,8 @@ def create_orchestrator_agent(
         if (
             ctx.deps.accepted_offer_total is not None
             and ctx.deps.quote_proposal is not None
-            and abs(
-                round(float(ctx.deps.quote_proposal.final_total), 2)
-                - round(float(ctx.deps.accepted_offer_total), 2)
-            )
-            > 0.01
+            and round(float(ctx.deps.quote_proposal.final_total) * 100)
+            != round(float(ctx.deps.accepted_offer_total) * 100)
         ):
             ctx.deps.service_error = True
             _emit_progress(

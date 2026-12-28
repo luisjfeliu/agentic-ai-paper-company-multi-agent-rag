@@ -1,6 +1,7 @@
 """Optional S11 Customer Negotiation Agent and bounded multi-turn demo runner."""
 
 import contextlib
+import io
 import os
 import re
 import sys
@@ -419,7 +420,8 @@ def run_negotiation_session(
             offer_total = round(float(offer["final_total"]), 2)
             if (
                 persona.max_budget is not None
-                and offer_total > float(persona.max_budget) + 1e-6
+                and round(offer_total * 100)
+                > round(float(persona.max_budget) * 100)
             ):
                 reason = (
                     f"Offer total ${offer_total:.2f} exceeds max budget "
@@ -484,7 +486,7 @@ def run_negotiation_session(
             if order_ctx.pending_verification:
                 fulfillment_status = "pending_verification"
                 outcome_status = "pending_verification"
-                charged = 0.0
+                charged: Optional[float] = None
             elif has_committed and receipt is not None:
                 charged = round(float(receipt.total_charged), 2)
                 if receipt.status == "fulfilled" and not order_ctx.service_error:
@@ -553,13 +555,23 @@ def run_negotiation_demo(
     paper_supplies: List[Dict[str, Any]],
     helper_factory: Callable[[Any], PaperCompanyBackend],
     animate: bool = False,
+    diagnostics_stream: Optional[Any] = None,
 ) -> List[NegotiationOutcome]:
     """Run two contrasting negotiation scenarios on an isolated temporary SQLite DB."""
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
     tmp.close()
     engine = create_engine(f"sqlite:///{tmp.name}")
+    diag_out = (
+        diagnostics_stream
+        if diagnostics_stream is not None
+        else (io.StringIO() if animate else sys.stderr)
+    )
     try:
-        init_db_fn(engine)
+        if animate:
+            with contextlib.redirect_stdout(diag_out):
+                init_db_fn(engine)
+        else:
+            init_db_fn(engine)
         demo_backend = helper_factory(engine)
         customer_agent = create_customer_negotiation_agent(model)
 
@@ -603,7 +615,7 @@ def run_negotiation_demo(
             customer_out = sys.stdout
             with TerminalProgressAnimator(enabled=animate, stream=customer_out) as animator:
                 if animate:
-                    with contextlib.redirect_stdout(sys.stderr):
+                    with contextlib.redirect_stdout(diag_out):
                         outcome = run_negotiation_session(
                             backend=demo_backend,
                             customer_agent=customer_agent,
@@ -635,11 +647,15 @@ def run_negotiation_demo(
                         f"  [Round {entry['round']} Customer ({entry['decision']})] "
                         f"{entry['message']}"
                     )
+            if outcome.status == "pending_verification" or outcome.total_charged is None:
+                charge_label = "charge pending verification"
+            else:
+                charge_label = f"charged=${outcome.total_charged:.2f}"
             print(
                 f"  => Outcome: {outcome.status} "
                 f"(customer={outcome.customer_decision}, "
                 f"fulfillment={outcome.fulfillment_status}) | "
-                f"charged=${outcome.total_charged:.2f}"
+                f"{charge_label}"
             )
             outcomes.append(outcome)
         return outcomes

@@ -5050,10 +5050,61 @@ class TestTerminalAnimation(unittest.TestCase):
                 if os.path.exists(p_tmp):
                     os.remove(p_tmp)
 
+        # Combined default streams (stdout + stderr captured together): zero internal leaks.
+        b_def, p_def = _make_isolated_backend()
+        combined = io.StringIO()
+        try:
+            import contextlib
+            stub_orch_def = create_orchestrator_agent(
+                FunctionModel(orch_model),
+                create_inventory_agent(FunctionModel(inv_model)),
+                create_quoting_agent(FunctionModel(quo_model)),
+                create_sales_fulfillment_agent(FunctionModel(sal_model)),
+            )
+            real_read_csv = pd.read_csv
+
+            def _read_csv_default(path, *args, **kwargs):
+                if str(path) == "quote_requests_sample.csv":
+                    return sample_df.copy()
+                return real_read_csv(path, *args, **kwargs)
+
+            with (
+                mock.patch.object(project_starter, "db_engine", b_def.db_engine),
+                mock.patch.object(project_starter, "backend", b_def),
+                mock.patch.object(project_starter, "get_orchestrator_agent", return_value=stub_orch_def),
+                mock.patch.object(project_starter.pd, "read_csv", side_effect=_read_csv_default),
+                mock.patch.object(project_starter.pd.DataFrame, "to_csv", return_value=None),
+                contextlib.redirect_stdout(combined),
+                contextlib.redirect_stderr(combined),
+            ):
+                project_starter.run_test_scenarios(
+                    animate=True,
+                    force_tty=False,
+                    sleep_seconds=0.0,
+                )
+            comb_out = combined.getvalue()
+            self.assertIn("[OK] Complete", comb_out)
+            self.assertIn("Response:", comb_out)
+            for leak in (
+                "Cash Balance",
+                "Inventory Value",
+                "Updated Cash",
+                "Updated Inventory",
+                "FINAL FINANCIAL REPORT",
+                "45059.70",
+                "4940.30",
+                "FUNC (get_supplier_delivery_date)",
+            ):
+                self.assertNotIn(leak, comb_out)
+        finally:
+            b_def.db_engine.dispose()
+            if os.path.exists(p_def):
+                os.remove(p_def)
+
         # CLI dispatch check for main(["--animate"])
         with mock.patch.object(project_starter, "run_test_scenarios", return_value=[]) as mock_run:
             project_starter.main(["--animate"])
-            mock_run.assert_called_once_with(animate=True)
+            mock_run.assert_called_once_with(animate=True, diagnostics_stream=None)
 
 
 class TestCustomerNegotiation(unittest.TestCase):
@@ -5553,6 +5604,136 @@ class TestCustomerNegotiation(unittest.TestCase):
         self.assertTrue(bctx.service_error)
         self.assertEqual(bctx.committed_sales, {})
 
+        # Subcase 4: One-cent mismatch ($4.99 accepted vs $5.00 quoted) must abort BEFORE writes.
+        def a4_inv(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "check_item_stock" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="check_item_stock",
+                            args={"item_name": "A4 paper", "requested_quantity": 100},
+                            tool_call_id="c1",
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "request_date": "2025-04-01",
+                            "deadline_date": "2025-04-15",
+                            "items": [
+                                {
+                                    "requested_text": "100 A4 paper",
+                                    "canonical_item_name": "A4 paper",
+                                    "quantity": 100,
+                                    "unit_price": 0.05,
+                                    "on_hand_stock": 272,
+                                    "restock_qty": 0,
+                                    "restock_ordered": False,
+                                    "estimated_delivery_date": "2025-04-01",
+                                    "status": "in_stock",
+                                    "note": "In stock.",
+                                }
+                            ],
+                            "has_fulfillable_items": True,
+                            "summary": "In stock.",
+                        },
+                    )
+                ]
+            )
+
+        def a4_quo(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "calculate_itemized_quote" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name="find_historical_quotes", args={"search_terms": ["a4"]}, tool_call_id="hq"),
+                        ToolCallPart(
+                            tool_name="calculate_itemized_quote",
+                            args={"line_items": [{"item_name": "A4 paper", "quantity": 100}]},
+                            tool_call_id="cq",
+                        ),
+                    ]
+                )
+            calc = next(
+                p.content for m in messages for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return" and p.tool_name == "calculate_itemized_quote"
+            )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "items": calc["items"],
+                            "subtotal": calc["subtotal"],
+                            "discount_pct": calc["discount_pct"],
+                            "discount_amount": calc["discount_amount"],
+                            "final_total": calc["final_total"],
+                            "discount_rationale": calc["discount_rationale"],
+                            "historical_reference_note": "Checked.",
+                        },
+                    )
+                ]
+            )
+
+        def a4_orch(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = [
+                p.tool_name
+                for m in messages
+                for p in m.parts
+                if getattr(p, "part_kind", None) == "tool-return"
+            ]
+            if "delegate_inventory_check" not in done:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="delegate_inventory_check",
+                            args={
+                                "requested_lines": [{"requested_text": "100 A4 paper", "quantity": 100}],
+                                "deadline_date": "2025-04-15",
+                            },
+                            tool_call_id="di",
+                        )
+                    ]
+                )
+            if "delegate_quote_generation" not in done:
+                return ModelResponse(parts=[ToolCallPart(tool_name="delegate_quote_generation", args={}, tool_call_id="dq")])
+            if "delegate_sales_fulfillment" not in done:
+                return ModelResponse(parts=[ToolCallPart(tool_name="delegate_sales_fulfillment", args={}, tool_call_id="ds")])
+            return ModelResponse(parts=[TextPart("Unable to finalize.")])
+
+        orch_cent = create_orchestrator_agent(
+            FunctionModel(a4_orch),
+            create_inventory_agent(FunctionModel(a4_inv)),
+            create_quoting_agent(FunctionModel(a4_quo)),
+            create_sales_fulfillment_agent(unused),
+        )
+        _, cctx = handle_customer_request_with_context(
+            backend=self.backend,
+            orchestrator_agent=orch_cent,
+            request_text="100 A4 paper (Date of request: 2025-04-01)",
+            request_date="2025-04-01",
+            deadline_date="2025-04-15",
+            accepted_offer_quantities={"A4 paper": 100},
+            accepted_offer_total=4.99,
+            accepted_offer_deadline="2025-04-15",
+        )
+        self.assertTrue(cctx.service_error)
+        self.assertEqual(cctx.committed_sales, {})
+
         tx_after = int(
             pd.read_sql("SELECT COUNT(*) AS n FROM transactions", self.backend.db_engine)["n"].iloc[0]
         )
@@ -5619,7 +5800,7 @@ class TestCustomerNegotiation(unittest.TestCase):
         self.assertEqual(out_err.status, "failed")
         self.assertEqual(out_err.total_charged, 0.0)
 
-        # Case 2: Pending verification -> pending_verification / $0.00.
+        # Case 2: Pending verification -> pending_verification / unknown charge (None).
         pend_ctx = OrderContext(backend=self.backend, request_date="2025-04-01", pending_verification=True)
         with mock.patch.object(
             neg_mod,
@@ -5636,7 +5817,26 @@ class TestCustomerNegotiation(unittest.TestCase):
         self.assertEqual(out_pend.customer_decision, "accepted")
         self.assertEqual(out_pend.fulfillment_status, "pending_verification")
         self.assertEqual(out_pend.status, "pending_verification")
-        self.assertEqual(out_pend.total_charged, 0.0)
+        self.assertIsNone(out_pend.total_charged)
+
+        # Demo printer must say "charge pending verification" instead of "$0.00".
+        import contextlib, io
+        demo_buf = io.StringIO()
+        with (
+            mock.patch.object(neg_mod, "run_negotiation_session", return_value=out_pend),
+            contextlib.redirect_stdout(demo_buf),
+            contextlib.redirect_stderr(demo_buf),
+        ):
+            neg_mod.run_negotiation_demo(
+                model=FunctionModel(accept_now),
+                orchestrator_agent=orch,
+                init_db_fn=lambda eng: None,
+                paper_supplies=self.backend.paper_supplies,
+                helper_factory=lambda eng: self.backend,
+                animate=True,
+            )
+        self.assertIn("charge pending verification", demo_buf.getvalue())
+        self.assertNotIn("charged=$0.00", demo_buf.getvalue())
 
         # Case 3: Rejected sale -> failed / rejected / $0.00.
         rej_ctx = OrderContext(backend=self.backend, request_date="2025-04-01")
@@ -5875,6 +6075,18 @@ class TestBusinessAdvisor(unittest.TestCase):
         )
         with self.assertRaises(ModelRetry):
             validate_advisor_output(DummyCtx(ctx_apr1), bad_json_report)
+
+        # One-cent discrepancy must be rejected by exact integer-cent comparison.
+        one_cent_metrics = dict(valid_metrics)
+        one_cent_metrics["cash_balance"] = round(float(valid_metrics["cash_balance"]) + 0.01, 2)
+        one_cent_report = BusinessAdvisoryReport(
+            as_of_date="2025-04-01",
+            executive_summary="Off by one cent.",
+            key_metrics=one_cent_metrics,
+            recommendations=recs,
+        )
+        with self.assertRaises(ModelRetry):
+            validate_advisor_output(DummyCtx(ctx_apr1), one_cent_report)
 
 
 if __name__ == "__main__":

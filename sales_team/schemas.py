@@ -230,7 +230,7 @@ class NegotiationOutcome(BaseModel):
     rounds_completed: int = Field(ge=0)
     transcript: List[Dict[str, Any]]
     final_response: str
-    total_charged: float = Field(default=0.0, ge=0.0)
+    total_charged: Optional[float] = Field(default=0.0, ge=0.0)
     approved_substitutes: List[str] = Field(default_factory=list)
 
 

@@ -1,4 +1,5 @@
 import contextlib
+import io
 import pandas as pd
 import numpy as np
 import os
@@ -714,7 +715,7 @@ def call_multi_agent_system(
             progress_callback=None,
         )
     customer_out = sys.stdout
-    diag_out = diagnostics_stream if diagnostics_stream is not None else sys.stderr
+    diag_out = diagnostics_stream if diagnostics_stream is not None else io.StringIO()
     with TerminalProgressAnimator(enabled=True, stream=customer_out) as animator:
         with contextlib.redirect_stdout(diag_out):
             return handle_customer_request(
@@ -800,7 +801,7 @@ def run_test_scenarios(
     diag_out = (
         diagnostics_stream
         if diagnostics_stream is not None
-        else (sys.stderr if animate else customer_out)
+        else (io.StringIO() if animate else customer_out)
     )
 
     if animate:
@@ -958,16 +959,30 @@ def main(argv=None):
         default="advisory_report.md",
         help="Output Markdown path for --advisor (default: advisory_report.md).",
     )
+    parser.add_argument(
+        "--diagnostics-log",
+        default=None,
+        help="Optional file path to write internal diagnostics/helper traces when --animate is set.",
+    )
     args = parser.parse_args(argv)
 
+    def _run_with_diag(fn):
+        if args.diagnostics_log:
+            with open(args.diagnostics_log, "w", encoding="utf-8") as log_f:
+                return fn(log_f)
+        return fn(None)
+
     if args.negotiate_demo:
-        return run_negotiation_demo(
-            model=get_model(),
-            orchestrator_agent=get_orchestrator_agent(),
-            init_db_fn=_init_demo_database_on_engine,
-            paper_supplies=paper_supplies,
-            helper_factory=_make_backend_for_engine,
-            animate=args.animate,
+        return _run_with_diag(
+            lambda diag_s: run_negotiation_demo(
+                model=get_model(),
+                orchestrator_agent=get_orchestrator_agent(),
+                init_db_fn=_init_demo_database_on_engine,
+                paper_supplies=paper_supplies,
+                helper_factory=_make_backend_for_engine,
+                animate=args.animate,
+                diagnostics_stream=diag_s,
+            )
         )
     if args.advisor:
         return run_advisor_analysis(
@@ -975,7 +990,11 @@ def main(argv=None):
             results_csv_path="test_results.csv",
             output_path=args.advisor_output,
         )
-    return run_test_scenarios(animate=args.animate)
+    return _run_with_diag(
+        lambda diag_s: run_test_scenarios(
+            animate=args.animate, diagnostics_stream=diag_s
+        )
+    )
 
 
 if __name__ == "__main__":

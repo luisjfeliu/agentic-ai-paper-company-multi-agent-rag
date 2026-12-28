@@ -323,7 +323,9 @@ def _values_match(actual: Any, expected: Any) -> bool:
     if isinstance(expected, float):
         if isinstance(actual, bool) or not isinstance(actual, (int, float)):
             return False
-        return math.isfinite(float(actual)) and abs(float(actual) - expected) <= 0.01
+        if not math.isfinite(float(actual)):
+            return False
+        return round(float(actual) * 100) == round(expected * 100)
     return actual == expected
 
 
